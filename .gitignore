@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+# runtime data
+inbox/
+outbox/
+work/
+demo_out/
+*.npz
+demo_out/
+demo_stale/
+demo_persist/

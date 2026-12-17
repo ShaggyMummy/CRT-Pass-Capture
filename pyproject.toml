@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crt-pass-capture"
+version = "0.1.0"
+description = "Raspberry Pi CRT color-pass capture: show R/G/B passes on a monochrome CRT, photograph them with a CSI camera, stitch to multi-track MKV"
+requires-python = ">=3.9"
+dependencies = ["numpy", "opencv-python-headless", "pyyaml"]
+
+[project.optional-dependencies]
+pi = ["picamera2"]          # installed via apt on Raspberry Pi OS: python3-picamera2
+display = ["pygame"]        # optional windowed/KMS display backend
+dev = ["pytest"]
+
+[project.scripts]
+crtpass = "crtpass.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["crtpass*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,71 @@
+# CRT color-pass capture configuration. Paths are relative to this file.
+paths:
+  inbox: inbox          # drop source videos here (e.g. a Samba share mounted/exported here)
+  outbox: outbox        # processed MKVs appear here
+  work: work
+  done: inbox/done
+  failed: inbox/failed
+  calibration: work/calibration.npz
+
+backend:
+  display: simulator    # simulator | kms
+  camera: simulator     # simulator | picamera2
+
+display:
+  width: 720            # NTSC composite frame size
+  height: 480
+  refresh_hz: 59.94
+  driver: pygame        # kms backend: pygame (SDL kmsdrm) | fbdev
+  sdl_driver: kmsdrm
+
+camera:
+  width: 960            # simulator size; on the Pi pick a sensor mode
+  height: 720
+  fps: 60
+  exposure_us: 8000     # locked manual exposure
+  analogue_gain: 1.0    # locked gain
+  colour_gains: [1.0, 1.0]
+  lens_position: 0.0    # manual focus (AF modules only)
+
+passes:
+  sequence: [R, G, B]   # later: C, M, Y, LUMA, ALPHA
+
+timing:
+  strategy: hold_settle
+  hold_refreshes: 3         # minimum refreshes each pass stays up
+  settle_refreshes: 2       # wait this many refreshes after a change
+  discard_after_change: 1   # camera frames thrown away after each change
+  max_retries: 4            # re-shows after a failed marker check
+  use_hardware_trigger: false
+
+verify:
+  enabled: true         # check the pass/frame marker in every capture
+
+calibration:
+  enabled: true
+  reuse: true           # reuse paths.calibration if it exists
+  crt_gamma: 2.2        # phosphor gamma to undo
+  apply_gamma: true
+  average: 2
+
+output:
+  pass_pix_fmt: gray16le   # gray16le | gray
+  copy_audio: true
+  exr: false               # also write an EXR sequence next to the MKV
+  suffix: _crtpasses
+
+simulator:
+  blur_sigma: 1.0
+  phosphor_gamma: 2.2
+  noise_sigma: 0.003
+  keystone: 0.04
+  persistence_s: 0.0    # >0: old frame bleeds into captures soon after a change
+  stale_every: 0        # every Nth capture returns the previous capture
+  stale_frames: []      # specific capture numbers that return the previous capture
+  drop_every: 0         # every Nth capture is dropped
+  seed: 1
+
+watch:
+  poll_s: 2.0
+  stable_checks: 2
+  extensions: [.mp4, .mov, .mkv, .avi, .mxf]

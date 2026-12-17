@@ -1,0 +1,142 @@
+"""End-to-end processing of one source file."""
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .calibrate import Calibration, calibrate, identity_calibration
+from .camera import make_camera
+from .clock import RealClock, VirtualClock
+from .display import make_display
+from .layout import Layout
+from .marker import MARKER_CELLS, encode
+from .passes import frame_steps, plan_passes
+from .source import SourceInfo, iter_frames, probe
+from .stitch import combine_rgb, extract_content
+from .strategy import StrategyStats, make_strategy
+from .verify import Verifier
+from .writers.exr import ExrSequenceWriter
+from .writers.mkv import MkvWriter
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class JobResult:
+    source: str
+    output: str
+    info: SourceInfo
+    frames: int
+    stats: StrategyStats
+    seconds: float
+    exr_dir: str | None = None
+    calibrated: bool = False
+    extra: dict = field(default_factory=dict)
+
+
+class Pipeline:
+    """Holds the display, camera and calibration across jobs."""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        d = cfg["display"]
+        self.layout = Layout(int(d["width"]), int(d["height"]), marker_bits=MARKER_CELLS)
+        sim = cfg["backend"]["display"] == "simulator" or cfg["backend"]["camera"] == "simulator"
+        self.clock = VirtualClock() if sim else RealClock()
+        self.display = make_display(cfg["backend"]["display"], d, self.clock)
+        cam_cfg = dict(cfg["camera"])
+        if cfg["backend"]["camera"] == "simulator":
+            cam_cfg.update(cfg["simulator"])
+        self.camera = make_camera(cfg["backend"]["camera"], cam_cfg, self.clock, self.display)
+        t = cfg["timing"]
+        self.stats = StrategyStats()
+        trig = None
+        if t.get("use_hardware_trigger"):
+            from .strategy import GpioTrigger
+            trig = GpioTrigger(pin=int(t.get("trigger_pin", 17)))
+        self.strategy = make_strategy(
+            t["strategy"], self.display, self.camera, self.clock, trig,
+            refresh_hz=float(d["refresh_hz"]), hold_refreshes=int(t["hold_refreshes"]),
+            settle_refreshes=int(t["settle_refreshes"]),
+            discard_after_change=int(t["discard_after_change"]),
+            max_retries=int(t["max_retries"]), use_trigger=bool(t.get("use_hardware_trigger")),
+            stats=self.stats)
+        self.sequence = plan_passes(cfg["passes"]["sequence"])
+        self.calib: Calibration | None = None
+
+    # ---- calibration ---------------------------------------------------
+    def ensure_calibration(self, force: bool = False) -> Calibration:
+        c = self.cfg["calibration"]
+        path = Path(self.cfg["paths"]["calibration"])
+        if not c["enabled"]:
+            self.calib = identity_calibration(self.layout)
+        elif not force and self.calib is not None:
+            pass
+        elif not force and c.get("reuse") and path.exists():
+            self.calib = Calibration.load(path, bool(c["apply_gamma"]))
+            log.info("loaded calibration %s", path)
+        else:
+            self.calib = calibrate(self.strategy, self.layout, float(c["crt_gamma"]),
+                                   bool(c["apply_gamma"]), int(c.get("average", 2)))
+            self.calib.save(path)
+        return self.calib
+
+    # ---- one job ---------------------------------------------------------
+    def process(self, src: str | Path, out: str | Path | None = None) -> JobResult:
+        t0 = time.monotonic()
+        src = Path(src)
+        info = probe(str(src))
+        o = self.cfg["output"]
+        out = Path(out) if out else Path(self.cfg["paths"]["outbox"]) / f"{src.stem}{o['suffix']}.mkv"
+        calib = self.ensure_calibration()
+        verifier = Verifier(self.layout, calib.homography, bool(self.cfg["verify"]["enabled"]))
+        work = Path(self.cfg["paths"]["work"])
+        work.mkdir(parents=True, exist_ok=True)
+
+        composite_ok = all(p in self.sequence for p in "RGB")
+        writer = MkvWriter(out, info.width, info.height, info.fps, self.sequence, str(src),
+                           bool(o["copy_audio"]) and info.has_audio, o["pass_pix_fmt"], work,
+                           composite=composite_ok)
+        exr = None
+        exr_dir = None
+        if o.get("exr"):
+            exr_dir = out.with_suffix("").parent / f"{out.stem}_exr"
+            exr = ExrSequenceWriter(exr_dir, info.width, info.height, self.sequence, composite_ok)
+
+        n = 0
+        try:
+            for idx, rgb in enumerate(iter_frames(str(src), info.width, info.height)):
+                passes = {}
+                for step in frame_steps(idx, rgb, self.sequence):
+                    screen = self.layout.compose(step.image, encode(step.pass_name, idx),
+                                                 (info.width, info.height))
+                    label = f"frame {idx} pass {step.pass_name}"
+
+                    def check(cap, p=step.pass_name, i=idx):
+                        r = verifier.check(cap, p, i)
+                        return r.ok, r.reason
+
+                    cap = self.strategy.acquire(screen, check, label)
+                    rect = calib.correct(verifier.rectify(cap))
+                    passes[step.pass_name] = extract_content(rect, self.layout, info.width, info.height)
+                comp = combine_rgb(passes) if composite_ok else None
+                writer.write_frame(passes, comp)
+                if exr:
+                    exr.write_frame(passes, comp)
+                n += 1
+                if n % 24 == 0:
+                    log.info("%s: %d frames", src.name, n)
+            writer.close()
+            if exr:
+                exr.close()
+        except BaseException:
+            writer.abort()
+            raise
+        return JobResult(str(src), str(out), info, n, self.stats, time.monotonic() - t0,
+                         str(exr_dir) if exr_dir else None, self.cfg["calibration"]["enabled"])
+
+    def close(self) -> None:
+        self.camera.close()
+        self.display.close()
