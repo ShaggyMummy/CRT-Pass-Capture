@@ -148,7 +148,61 @@ class HoldSettleStrategy(CaptureStrategy):
         raise StrategyError(f"{label}: no verified capture after {self.max_retries + 1} attempts")
 
 
-STRATEGIES = {"hold_settle": HoldSettleStrategy}
+class FrameSteppedStrategy(HoldSettleStrategy):
+    """Default strategy for the HQ Camera (IMX477, rolling shutter) on the Pi 3B+.
+
+    Each pass is held completely static on the CRT and photographed with a long
+    exposure lasting a whole number of NTSC field periods (1/59.94 s each).
+    Default 4 fields = 4/59.94 s = 66.7 ms (~1/15 s). Because the exposure spans
+    whole fields, every scanline integrates the same number of CRT refreshes, so
+    the rolling shutter leaves no scanline banding, and the long exposure
+    averages the interlaced fields.
+
+    Sequence per pass (and per retry):
+      1. show the pass and leave it static
+      2. wait ``settle_fields`` field periods (phosphor + display pipeline)
+      3. discard ``discard_after_change`` captures (default 1: the first capture
+         after the change, which may still show the previous pass)
+      4. take a long exposure that starts after the settle time
+      5. check the marker; on mismatch, re-run from 1
+    """
+    name = "frame_stepped"
+
+    def __init__(self, display, camera, clock, trigger=None, *, field_hz: float = 59.94,
+                 exposure_fields: int = 4, settle_fields: int = 2, discard_after_change: int = 1,
+                 max_retries: int = 4, use_trigger: bool = False,
+                 stats: StrategyStats | None = None):
+        if exposure_fields < 1:
+            raise ValueError("exposure_fields must be >= 1")
+        self.field_s = 1.0 / field_hz
+        self.exposure_fields = int(exposure_fields)
+        self.exposure_s = self.exposure_fields * self.field_s
+        # ask the camera for this exposure (both backends honour exposure_override_s)
+        camera.exposure_override_s = self.exposure_s
+        super().__init__(display, camera, clock, trigger, refresh_hz=field_hz,
+                         hold_refreshes=settle_fields, settle_refreshes=settle_fields,
+                         discard_after_change=discard_after_change, max_retries=max_retries,
+                         use_trigger=use_trigger, stats=stats)
+
+
+class LiveGlobalShutterStrategy(CaptureStrategy):
+    """FUTURE: live / hardware-synced capture at 60 fps with a global-shutter
+    camera (e.g. GS Camera IMX296). Not implemented in v0; kept as a named
+    strategy so it can be added without changing the pipeline."""
+    name = "live_gs_60fps"
+
+    def __init__(self, *a, **k):
+        raise NotImplementedError("live_gs_60fps is a future strategy (global shutter, live 60 fps)")
+
+    def acquire(self, display_frame, check, label):  # pragma: no cover
+        raise NotImplementedError
+
+
+STRATEGIES = {
+    "frame_stepped": FrameSteppedStrategy,
+    "hold_settle": HoldSettleStrategy,
+    "live_gs_60fps": LiveGlobalShutterStrategy,
+}
 
 
 def make_strategy(name: str, *args, **kwargs) -> CaptureStrategy:

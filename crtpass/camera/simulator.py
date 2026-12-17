@@ -60,19 +60,31 @@ class SimulatedCamera(Camera):
         ])
         return cv2.getPerspectiveTransform(src, dst)
 
+    @property
+    def current_exposure_s(self) -> float:
+        return float(self.exposure_override_s or self.exposure_s)
+
     def render(self, t_start: float, force_prev: bool = False) -> np.ndarray:
         """Render what the sensor integrates for an exposure starting at t_start.
 
         force_prev: render the previously displayed frame instead (stale buffer).
         """
-        t_mid = t_start + self.exposure_s / 2.0
-        cur, prev, age = self.display.state_at(t_mid)
-        if force_prev and prev is not None:
-            cur, prev = prev, None
-        img = cur
-        if prev is not None and self.persistence_s > 0 and age < self.persistence_s:
-            a = max(age, 0.0) / self.persistence_s  # 0 = all old, 1 = all new
-            img = a * cur + (1 - a) * prev
+        # Integrate over the exposure: average a few samples across the exposure
+        # window, so a long exposure that overlaps a pass change records a blend.
+        expo = self.current_exposure_s
+        n_samples = 1 if expo <= self.period else 8
+        acc = None
+        for k in range(n_samples):
+            t = t_start + expo * (k + 0.5) / n_samples
+            cur, prev, age = self.display.state_at(t)
+            if force_prev and prev is not None:
+                cur, prev = prev, None
+            s_ = cur
+            if prev is not None and self.persistence_s > 0 and age < self.persistence_s:
+                a = max(age, 0.0) / self.persistence_s  # 0 = all old, 1 = all new
+                s_ = a * cur + (1 - a) * prev
+            acc = s_ if acc is None else acc + s_
+        img = acc / n_samples
         light = np.clip(img, 0, 1) ** self.gamma
         cam = cv2.warpPerspective(light, self.H_display_to_cam, (self.width, self.height),
                                   flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
@@ -85,10 +97,13 @@ class SimulatedCamera(Camera):
 
     def capture(self) -> Capture | None:
         # wait for the next sensor frame to be ready
+        # a long exposure cannot finish sooner than the exposure length
+        expo = self.current_exposure_s
+        self._next_ready = max(self._next_ready, self.clock.now() + expo)
         self.clock.advance_to(self._next_ready)
         t_ready = self._next_ready
-        self._next_ready += self.period
-        t_start = t_ready - self.exposure_s
+        self._next_ready += max(self.period, expo)
+        t_start = t_ready - expo
         self.frame_no += 1
         self.capture_no += 1
         n = self.capture_no
@@ -104,5 +119,5 @@ class SimulatedCamera(Camera):
         if stale:
             self.stale_injected += 1
         return Capture(img, timestamp_ns=int(t_start * 1e9),
-                       meta={"exposure_start_s": t_start, "sensor_frame": self.frame_no,
+                       meta={"exposure_start_s": t_start, "exposure_s": expo, "sensor_frame": self.frame_no,
                              "stale": bool(stale)})

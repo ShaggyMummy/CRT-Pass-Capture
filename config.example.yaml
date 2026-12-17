@@ -19,8 +19,12 @@ display:
   sdl_driver: kmsdrm
 
 camera:
-  width: 960            # simulator size; on the Pi pick a sensor mode
+  width: 960            # output size (simulator: camera image; Pi: ISP output, downscale here)
   height: 720
+  sensor_mode: null     # Pi: e.g. {output_size: [2028, 1520], bit_depth: 12} for binned IMX477
+  buffer_count: 2       # Pi 3B+ has 1 GB RAM; keep this small
+  save_raw_dng: false   # Pi: also save each capture as DNG (optional)
+  raw_dir: work/raw
   fps: 60
   exposure_us: 8000     # locked manual exposure
   analogue_gain: 1.0    # locked gain
@@ -31,10 +35,13 @@ passes:
   sequence: [R, G, B]   # later: C, M, Y, LUMA, ALPHA
 
 timing:
-  strategy: hold_settle
+  strategy: frame_stepped   # frame_stepped (default) | hold_settle | live_gs_60fps (future)
+  field_hz: 59.94           # NTSC field rate
+  exposure_fields: 4        # whole fields per exposure: 4/59.94 s = 66.7 ms (~1/15 s)
+  settle_fields: 2          # wait after each pass change before exposing
   hold_refreshes: 3         # minimum refreshes each pass stays up
   settle_refreshes: 2       # wait this many refreshes after a change
-  discard_after_change: 1   # camera frames thrown away after each change
+  discard_after_change: 1   # captures thrown away after each change (first capture = settle)
   max_retries: 4            # re-shows after a failed marker check
   use_hardware_trigger: false
 

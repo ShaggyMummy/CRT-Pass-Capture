@@ -70,7 +70,7 @@ flowchart LR
 | `crtpass/passes.py` | pass planner; R/G/B implemented, C/M/Y/LUMA/ALPHA registered as planned |
 | `crtpass/layout.py` | screen layout: corner fiducials, marker strip, letterboxed content |
 | `crtpass/marker.py` | encodes and decodes the pass-verification marker |
-| `crtpass/strategy.py` | pluggable timing (`hold_settle`), trigger hook (`NoTrigger`, `GpioTrigger` stub) |
+| `crtpass/strategy.py` | pluggable timing (`frame_stepped` default, `hold_settle`, `live_gs_60fps` future), trigger hook (`NoTrigger`, `GpioTrigger` stub) |
 | `crtpass/display/` | `simulator`, `kms` (pygame/KMSDRM or fbdev, untested) |
 | `crtpass/camera/` | `simulator`, `picamera2_backend` (untested) |
 | `crtpass/geometry.py` | finds fiducials, computes the homography, rectifies |
@@ -89,7 +89,14 @@ flowchart LR
    the top, and the pass image letterboxed in the middle.
 2. The marker is 30 black/white cells: a black and a white reference, sync bits `10`,
    a 3-bit pass id, a 20-bit frame index and a 3-bit checksum.
-3. Strategy `hold_settle`: show the pass, wait `settle_refreshes` CRT refreshes, throw
+3. Default strategy `frame_stepped` (HQ Camera, rolling shutter): hold the pass static and
+   expose for a whole number of NTSC field periods (1/59.94 s each), default 4 fields =
+   66.7 ms (~1/15 s). Whole-field exposures mean every scanline integrates the same
+   number of CRT refreshes, so rolling shutter leaves no banding. The pass is shown, the
+   pipeline waits `settle_fields` fields, throws away `discard_after_change` captures
+   (default 1: the first capture after the change), then keeps a long exposure that
+   started after settling.
+   The older `hold_settle` strategy is still available: show the pass, wait `settle_refreshes` CRT refreshes, throw
    away `discard_after_change` camera frames, then keep the first frame whose exposure
    started after the settle time. The exposure start comes from the camera metadata
    (Picamera2 `SensorTimestamp`).
@@ -138,48 +145,65 @@ The simulated CRT keeps a short history of displayed frames. The simulated camer
 
 It uses a virtual clock, so runs are fast and deterministic for a given seed.
 
-## Raspberry Pi setup (not yet verified on hardware)
+## Raspberry Pi setup (Pi 3B+, not yet verified on hardware)
 
-Composite output, from the Raspberry Pi documentation:
+Target hardware (from Hardware): **Raspberry Pi 3B+**, **Curtis RTO68M** 5 inch B&W NTSC
+composite CRT, **Raspberry Pi HQ Camera** (SC0261, IMX477, 12.3 MP, rolling shutter,
+12-bit RAW, long exposures), manual CS/C lens, Adafruit #2881 TRRS-to-RCA cable.
+
+Composite output on the Pi 3B+ (Raspberry Pi documentation):
+
+- The Pi 3B+ has composite on its 3.5 mm AV jack.
+- `enable_tvout` defaults to **1** on "all other models", which includes the Pi 3, so it
+  does not need to be set. It only defaults to 0 on the Pi 4, CM4 and keyboard models.
+- Composite is only used when HDMI output is disabled, which happens when no HDMI
+  display is detected. Leave HDMI unplugged.
 
 ```ini
-# /boot/firmware/config.txt
+# /boot/config.txt on older Pi OS releases, /boot/firmware/config.txt on Bookworm and later
 dtoverlay=vc4-kms-v3d,composite
-enable_tvout=1        # Pi 4 / CM4 / Zero series; ignored on Pi 5 and later
 ```
 
-The `,composite` overlay parameter enables composite output. On a Pi 4 it disables the
-other outputs. Composite defaults to NTSC. To force a mode, append to the single line in
-`/boot/firmware/cmdline.txt`:
+The `,composite` parameter is listed on the generic `vc4-kms-v3d` overlay, which is the
+one the Pi 3 uses. Composite defaults to NTSC. To force NTSC and keep the connector on,
+append this to the single line in `cmdline.txt`:
 
 ```
-video=Composite-1:720x480@60i,tv_mode=NTSC
+video=Composite-1:720x480@60ie,tv_mode=NTSC
 ```
 
-The docs show the interlaced form `720x480@60ie`. Whether a progressive 240p mode is
-better for frame-accurate capture is still open. The composite connector reports its
-status as unknown, so the desktop may not start on it. A fullscreen KMSDRM app or fbdev
-should still work, but that needs testing. Older notes also mention `sdtv_mode=0` (NTSC).
+The composite connector reports its status as unknown, and the desktop needs a connector
+that reports as connected. Running from the console with a fullscreen KMSDRM app or
+fbdev should avoid that, but it has not been tested. Whether interlaced 480i or
+progressive 240p is better for capture is still open.
 
 Software:
 
 ```bash
-sudo apt install python3-picamera2 ffmpeg python3-pygame
-# or use a venv with --system-site-packages so picamera2 is visible
+sudo apt install python3-picamera2 ffmpeg
+python3 -m venv --system-site-packages .venv   # so the apt picamera2 is visible
+.venv/bin/pip install numpy opencv-python-headless pyyaml
 ```
 
-Set `backend.display: kms` and `backend.camera: picamera2` in the config. The display
-backend uses pygame with `SDL_VIDEODRIVER=kmsdrm` by default, or writes to `/dev/fb0`
-with `display.driver: fbdev`.
+Set `backend.display: kms` and `backend.camera: picamera2`. The display backend uses
+pygame with `SDL_VIDEODRIVER=kmsdrm` by default, or `/dev/fb0` with `display.driver: fbdev`.
 
-Camera: the backend turns off AE and AWB and locks `ExposureTime`, `AnalogueGain` and
-`ColourGains`. On AF modules it sets `AfMode=0` (manual) and `LensPosition`. It reads
-`SensorTimestamp` from each request's metadata. Set the exposure to cover whole CRT
-refreshes (multiples of about 16.7 ms for NTSC) to avoid brightness beating. That still
-needs testing.
+Camera (HQ Camera): AE and AWB off, `ExposureTime`, `AnalogueGain` and `ColourGains`
+locked, noise reduction off. Focus and iris are set and taped on the lens. In
+`frame_stepped` mode the exposure is `exposure_fields / 59.94` s.
 
-Network share: export the inbox and outbox folders with Samba. Any share setup is fine,
-as long as finished files land in `paths.inbox`.
+Pi 3B+ limits (1 GB RAM, slow CPU):
+
+- Frames are streamed one at a time from ffmpeg, processed, and spooled to raw files on
+  disk (in `paths.work`) before the final mux. Nothing holds the whole clip in memory.
+- `camera.buffer_count` defaults to 2, and each request is released right after use.
+- `camera.width`/`camera.height` set the output size, and `camera.sensor_mode` can
+  select a binned IMX477 mode (e.g. 2028x1520) to cut memory and readout time.
+- `camera.save_raw_dng: true` optionally saves DNG files to `camera.raw_dir`. DNGs are
+  large, so watch SD card space.
+
+Network share: export the inbox and outbox folders with Samba, so finished files land in
+`paths.inbox`.
 
 ## Config reference
 
@@ -201,20 +225,24 @@ See `config.example.yaml`. Every key has a default in `crtpass/config.py`.
 
 ## Open hardware questions (for Hardware)
 
-1. Which Pi model? Pi 4 or 5 both have composite through `vc4-kms-v3d,composite`. Does the Pi 5's composite behave the same?
-2. Which CSI sensor? Resolution, mono vs color (a mono sensor avoids the Bayer filter and gives more light), and global vs rolling shutter. How does a rolling shutter interact with the CRT raster scan (banding or tearing)?
-3. Can we get a vsync or trigger signal, e.g. CRT vertical sync or a camera strobe/trigger line to a GPIO, so capture timing doesn't rely on delays alone? Which pins?
-4. What input standard does the CRT use (NTSC composite, or separate sync), and is it truly monochrome/single-gun? Interlaced 480i or progressive 240p?
-5. Phosphor persistence: how many refreshes until a changed frame is fully settled?
-6. Lens and filters: focal length, close focus, and whether a neutral density or polarizing filter helps with glare and exposure.
-7. Mounting and light shielding: a rigid camera-to-CRT mount, a light-tight shroud, and keeping reflections off the glass.
-8. Which cable and pinout for Pi composite (4-pole 3.5 mm TRRS wiring varies)?
+1. Composite on the Pi 3B+ with KMS: does `dtoverlay=vc4-kms-v3d,composite` give a stable
+   NTSC picture on the Curtis RTO68M from the console, and is 480i or 240p better?
+2. HQ Camera: which sensor mode and output size fit the Pi 3B+ memory, and how long does
+   a 4-field (66.7 ms) or 6-field (100 ms) exposure plus readout take per capture?
+3. Rolling shutter with long exposures: does 4 fields fully remove banding on this CRT?
+4. Phosphor persistence: how many fields after a pass change until the old pass is gone?
+5. Is a vsync/trigger signal needed at all in frame-stepped mode, or are settle delays
+   plus marker checks enough? (The GS camera's XTR trigger is only for the future live path.)
+6. Lens: 6 mm CS vs 16 mm C, and any filtering for glare.
+7. Mounting and a matte-black light shroud between the CRT and the lens.
+8. Ground loop hum bars: is an isolator or a shared 12 V supply needed?
 
 ## Next steps
 
 - CMY passes, a luminance pass, and the **CRT alpha/matte pass**: capture a black field
   and the content, then use the difference to separate emitted CRT light from
   reflections, giving a keyable matte of the screen.
+- The future `live_gs_60fps` strategy (global shutter, live or hardware-synced 60 fps).
 - A/B frame-rate and timing strategies: hold counts, settle delays, discarding frames,
   exposure as a multiple of the refresh period, and a hardware trigger.
 - EXR: multi-channel or multi-part EXR with all passes in one file per frame, with alpha.
@@ -225,5 +253,5 @@ See `config.example.yaml`. Every key has a default in `crtpass/config.py`.
 ## Status / unverified
 
 - Tested only with the simulator on the build box (see tests).
-- Not tested: composite output on a Pi, the KMS/pygame/fbdev display, Picamera2 controls
+- Not tested: composite output on a Pi 3B+, the KMS/pygame/fbdev display, Picamera2 controls
   and timestamps, and real CRT timing and phosphor behavior.

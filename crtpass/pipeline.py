@@ -56,13 +56,21 @@ class Pipeline:
         if t.get("use_hardware_trigger"):
             from .strategy import GpioTrigger
             trig = GpioTrigger(pin=int(t.get("trigger_pin", 17)))
-        self.strategy = make_strategy(
-            t["strategy"], self.display, self.camera, self.clock, trig,
-            refresh_hz=float(d["refresh_hz"]), hold_refreshes=int(t["hold_refreshes"]),
-            settle_refreshes=int(t["settle_refreshes"]),
-            discard_after_change=int(t["discard_after_change"]),
+        strat_kwargs = dict(
             max_retries=int(t["max_retries"]), use_trigger=bool(t.get("use_hardware_trigger")),
             stats=self.stats)
+        if t["strategy"] == "frame_stepped":
+            strat_kwargs.update(field_hz=float(t.get("field_hz", d["refresh_hz"])),
+                                exposure_fields=int(t["exposure_fields"]),
+                                settle_fields=int(t["settle_fields"]),
+                                discard_after_change=int(t["discard_after_change"]))
+        else:
+            strat_kwargs.update(refresh_hz=float(d["refresh_hz"]),
+                                hold_refreshes=int(t["hold_refreshes"]),
+                                settle_refreshes=int(t["settle_refreshes"]),
+                                discard_after_change=int(t["discard_after_change"]))
+        self.strategy = make_strategy(t["strategy"], self.display, self.camera, self.clock, trig,
+                                      **strat_kwargs)
         self.sequence = plan_passes(cfg["passes"]["sequence"])
         self.calib: Calibration | None = None
 

@@ -15,6 +15,9 @@ class Camera(ABC):
     def close(self) -> None:
         pass
 
+    # Strategies may set this (seconds) to request a specific exposure length.
+    exposure_override_s: float | None = None
+
 
 def make_camera(name: str, cfg: dict, clock=None, display=None) -> Camera:
     name = name.lower()
