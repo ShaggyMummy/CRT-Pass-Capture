@@ -7,7 +7,7 @@ name = "crt-pass-capture"
 version = "0.1.0"
 description = "Raspberry Pi CRT color-pass capture: show R/G/B passes on a monochrome CRT, photograph them with a CSI camera, stitch to multi-track MKV"
 requires-python = ">=3.9"
-dependencies = ["numpy", "opencv-python-headless", "pyyaml"]
+dependencies = ["numpy", "opencv-python-headless", "pyyaml", "pygame"]
 
 [project.optional-dependencies]
 pi = ["picamera2"]          # installed via apt on Raspberry Pi OS: python3-picamera2

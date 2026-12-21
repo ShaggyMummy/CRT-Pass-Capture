@@ -32,6 +32,8 @@ Other commands:
 python -m crtpass run INPUT.mov -c config.yaml [-o OUT.mkv] [--exr]
 python -m crtpass calibrate -c config.yaml
 python -m crtpass watch -c config.yaml          # hot-folder daemon (--once scans and exits)
+python -m crtpass ui --sim                      # 800×480 touch UI on a desktop window
+python -m crtpass ui --sim --headless --screenshot docs/ui   # write tab PNGs and exit
 ```
 
 Needs `ffmpeg`/`ffprobe` on PATH.
@@ -81,7 +83,12 @@ flowchart LR
 | `crtpass/writers/exr.py` | optional EXR sequence (float32) through ffmpeg's EXR encoder |
 | `crtpass/pipeline.py` | one job end to end |
 | `crtpass/watcher.py` | hot-folder daemon |
-| `crtpass/cli.py` | `run`, `watch`, `calibrate`, `demo` |
+| `crtpass/cli.py` | `run`, `watch`, `calibrate`, `demo`, `ui` |
+| `crtpass/patterns.py` | alignment, ChArUco, ramp and step-wedge patterns |
+| `crtpass/scopes.py` | luma histogram, waveform, clipping and Laplacian focus meter |
+| `crtpass/tone.py` | step-wedge tone curve and 256-entry LUT |
+| `crtpass/monitor.py` | batch-run counters, progress, elapsed time and ETA |
+| `crtpass/ui/` | 800×480 four-mode touchscreen (align, calib, tone, run) |
 
 ## How a pass is captured
 
@@ -132,6 +139,45 @@ homography, and stores the rectified white and black fields for flat-field corre
 missing. Calibration captures are checked by field brightness, so a stale frame can't
 corrupt them. Delete the file to recalibrate after moving the camera.
 
+The touchscreen **CALIB** and **TONE** tabs extend the same `.npz`: ChArUco corners
+refine the homography and a mild radial `k1`, white/black fields still supply the
+flat-field, and a step-wedge writes a 256-entry tone LUT. Older calibration files
+without those extra keys still load.
+
+## 7" touchscreen UI (labwc dual display)
+
+The Pi 3B+ can drive both outputs at once under **labwc** (Wayland):
+
+| Output | Role | Mode | Position |
+|---|---|---|---|
+| `Composite-1` | Curtis RTO68M B&W CRT | `720×480i @ 59.94 Hz` (or `720×240` 240p) | `0,0` |
+| `DSI-1` | official 7" capacitive panel (`ft5x06`) | `800×480 @ 60.03 Hz` | `720,0` |
+
+```bash
+# on the Pi, inside the labwc session
+python -m crtpass ui -c config.pi.example.yaml --display labwc --input inbox/clip.mov
+```
+
+`--display labwc` places the pattern window on `Composite-1` and the 800×480 touch UI
+on `DSI-1`. Live preview and scopes run on a downscaled buffer (~12 fps in setup
+modes, once per pass during a batch run) so the 3B+ stays responsive.
+
+Four modes:
+
+1. **ALIGN** — grid / Siemens star / focus bars / corners / ChArUco on the CRT, camera overlay, diff view, loupe and focus meter on the DSI panel.
+2. **CALIB** — one-tap ChArUco + fiducial + white/black pass; shows RMSE, uniformity and pass/fail.
+3. **TONE** — step-wedge LUT, field-locked exposure (1/2/4/6 NTSC fields), analogue gain, lift/gamma/gain, histogram and waveform with clip flags.
+4. **RUN** — source vs capture, pass/frame counters, progress, elapsed, ETA, Pause and Stop.
+
+Simulator / CI (no Pi, no CRT):
+
+```bash
+python -m crtpass ui --sim                         # windowed 800×480 UI
+python -m crtpass ui --sim --display window
+SDL_VIDEODRIVER=dummy python -m crtpass ui --sim --headless --frames 2
+python -m crtpass ui --sim --headless --screenshot docs/ui
+```
+
 ## Simulator
 
 The simulated CRT keeps a short history of displayed frames. The simulated camera:
@@ -145,11 +191,15 @@ The simulated CRT keeps a short history of displayed frames. The simulated camer
 
 It uses a virtual clock, so runs are fast and deterministic for a given seed.
 
-## Raspberry Pi setup (Pi 3B+, not yet verified on hardware)
+## Raspberry Pi setup (Pi 3B+)
 
-Target hardware (from Hardware): **Raspberry Pi 3B+**, **Curtis RTO68M** 5 inch B&W NTSC
-composite CRT, **Raspberry Pi HQ Camera** (SC0261, IMX477, 12.3 MP, rolling shutter,
-12-bit RAW, long exposures), manual CS/C lens, Adafruit #2881 TRRS-to-RCA cable.
+Verified capture bench: **Raspberry Pi 3B+ Rev 1.3**, Debian 13 (trixie, aarch64),
+**labwc**, **Curtis RTO68M** B&W NTSC composite CRT on `Composite-1`, official 7"
+DSI touchscreen on `DSI-1`, **Pi Camera Module v2** (IMX219, 8 MP) at **1640×1232**.
+See `config.pi.example.yaml`. The HQ Camera (IMX477) keys in `config.example.yaml`
+still work; only the sensor size changes.
+
+Earlier notes below still apply to composite bring-up.
 
 Composite output on the Pi 3B+ (Raspberry Pi documentation):
 
@@ -180,9 +230,9 @@ progressive 240p is better for capture is still open.
 Software:
 
 ```bash
-sudo apt install python3-picamera2 ffmpeg
+sudo apt install python3-picamera2 python3-pygame ffmpeg
 python3 -m venv --system-site-packages .venv   # so the apt picamera2 is visible
-.venv/bin/pip install numpy opencv-python-headless pyyaml
+.venv/bin/pip install numpy opencv-python-headless pyyaml pygame
 ```
 
 Set `backend.display: kms` and `backend.camera: picamera2`. The display backend uses
@@ -222,6 +272,7 @@ See `config.example.yaml`. Every key has a default in `crtpass/config.py`.
 | `output` | `pass_pix_fmt` (gray16le or gray), `copy_audio`, `exr`, `suffix` |
 | `simulator` | `blur_sigma`, `phosphor_gamma`, `noise_sigma`, `keystone`, `persistence_s`, `stale_every`, `stale_frames`, `drop_every`, `seed` |
 | `watch` | `poll_s`, `stable_checks`, `extensions` |
+| `ui` | `width`, `height`, `preview_fps`, `preview_width`, `preview_height`, `crt_output`, `touch_output`, `crt_position`, `touch_position`, `crt_size`, `touch_size` |
 
 ## Open hardware questions (for Hardware)
 

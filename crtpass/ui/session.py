@@ -1,0 +1,299 @@
+"""Hardware / simulator session shared by the four touchscreen modes.
+
+Owns the CRT display backend, the CSI camera, a downscaled working buffer and
+the calibration / batch-run helpers. Preview frames are resized immediately so
+the Pi 3B+ never keeps a 1640×1232 stack in RAM.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+from ..calibrate import (Calibration, CalibrationError, evaluate_calibration,
+                         geometry_from_charuco)
+from ..camera import make_camera
+from ..clock import RealClock, VirtualClock
+from ..config import load_config
+from ..display import make_display
+from ..display.crt_window import CrtWindowDisplay, MemoryDisplay
+from ..display.routing import choose_display_mode, resolve_layout
+from ..geometry import homography_from_fiducials, rectify
+from ..layout import Layout
+from ..marker import MARKER_CELLS
+from ..patterns import render_pattern
+from ..pipeline import Pipeline
+from ..scopes import downscale, field_exposure_seconds
+from ..tone import calibrate_tone
+
+log = logging.getLogger(__name__)
+
+
+class JobControl:
+    """Pause / stop flag plus once-per-pass callback for the run monitor."""
+
+    def __init__(self, session: "UiSession"):
+        self.session = session
+        self.stopped = False
+        self._pause = threading.Event()
+        self._pause.set()
+
+    def pause(self) -> None:
+        self._pause.clear()
+        self.session.monitor.pause(time.monotonic())
+
+    def resume(self) -> None:
+        self.session.monitor.resume(time.monotonic())
+        self._pause.set()
+
+    def stop(self) -> None:
+        self.stopped = True
+        self._pause.set()
+        self.session.monitor.stop(time.monotonic())
+
+    def wait_if_paused(self) -> None:
+        self._pause.wait()
+
+    def on_pass(self, frame_index, pass_index, pass_name, source, capture, screen) -> None:
+        self.session.monitor.note_pass(time.monotonic(), frame_index, pass_index, pass_name,
+                                       source=source, capture=capture)
+        # once-per-pass preview: keep the latest downscaled pair only
+        ui = self.session.cfg["ui"]
+        self.session.last_source = downscale(source, int(ui["preview_width"]), int(ui["preview_height"]))
+        self.session.last_capture = downscale(capture, int(ui["preview_width"]), int(ui["preview_height"]))
+        self.session.last_screen = screen
+
+
+class UiSession:
+    def __init__(self, cfg: dict, *, sim: bool = False, display_mode: str = "auto",
+                 headless: bool = False, input_path: str | None = None):
+        self.cfg = cfg
+        self.sim = bool(sim or cfg["backend"]["display"] == "simulator"
+                        or cfg["backend"]["camera"] == "simulator")
+        if sim:
+            cfg["backend"]["display"] = "simulator"
+            cfg["backend"]["camera"] = "simulator"
+        self.display_mode = choose_display_mode(display_mode, self.sim, headless)
+        self.headless = self.display_mode == "headless"
+        self.layout_info = resolve_layout(cfg)
+        d = cfg["display"]
+        self.layout = Layout(int(d["width"]), int(d["height"]), marker_bits=MARKER_CELLS)
+        # Interactive UI uses a real clock so preview pacing matches the panel.
+        # The offline pipeline still uses VirtualClock when constructed on its own.
+        self.clock = RealClock() if not self.sim else VirtualClock()
+        self.display = self._open_display()
+        cam_cfg = dict(cfg["camera"])
+        if cfg["backend"]["camera"] == "simulator":
+            cam_cfg.update(cfg["simulator"])
+        self.camera = make_camera(cfg["backend"]["camera"], cam_cfg, self.clock, self.display)
+        self.preview_w = int(cfg["ui"]["preview_width"])
+        self.preview_h = int(cfg["ui"]["preview_height"])
+        self.pattern_name = "grid"
+        self.pattern = render_pattern(self.pattern_name, self.layout.width, self.layout.height,
+                                      self.layout)
+        self.last_full = np.zeros((int(cam_cfg.get("height", 720)), int(cam_cfg.get("width", 960))),
+                                  np.float32)
+        self.last_preview = downscale(self.last_full, self.preview_w, self.preview_h)
+        self.last_source = None
+        self.last_capture = None
+        self.last_screen = None
+        self.calib: Calibration | None = None
+        self.calib_metrics: dict = {}
+        self.tone_info: dict = {}
+        self.exposure_fields = int(cfg["timing"].get("exposure_fields", 4))
+        self.analogue_gain = float(cfg["camera"].get("analogue_gain", 1.0))
+        self.lift = 0.0
+        self.gamma = 1.0
+        self.gain = 1.0
+        self.input_path = input_path
+        from ..monitor import RunMonitor
+        self.monitor = RunMonitor()
+        self.control: JobControl | None = None
+        self._run_thread: threading.Thread | None = None
+        self._run_error: str | None = None
+        self.show_pattern(self.pattern_name)
+
+    def _open_display(self):
+        d = self.cfg["display"]
+        w, h = int(d["width"]), int(d["height"])
+        if self.sim or self.headless:
+            if self.sim:
+                return make_display("simulator", d, self.clock)
+            return MemoryDisplay(w, h, self.clock)
+        if self.display_mode == "labwc":
+            size = self.layout_info["crt_size"]
+            # keep pipeline layout in sync with the live composite mode
+            if size[0] and size[1]:
+                w, h = int(size[0]), int(size[1])
+                self.cfg["display"]["width"] = w
+                self.cfg["display"]["height"] = h
+                self.layout = Layout(w, h, marker_bits=MARKER_CELLS)
+            return CrtWindowDisplay(w, h, position=self.layout_info["crt_pos"], fullscreen=True)
+        return make_display(self.cfg["backend"]["display"], d, self.clock)
+
+    # ---- CRT + camera --------------------------------------------------
+    def show_pattern(self, name: str) -> np.ndarray:
+        self.pattern_name = name
+        self.pattern = render_pattern(name, self.layout.width, self.layout.height, self.layout)
+        self.display.show(self.pattern)
+        return self.pattern
+
+    def grab_preview(self) -> np.ndarray:
+        cap = self.camera.preview() if hasattr(self.camera, "preview") else self.camera.capture()
+        if cap is None:
+            return self.last_preview
+        self.last_full = cap.image
+        self.last_preview = downscale(cap.image, self.preview_w, self.preview_h)
+        return self.last_preview
+
+    def grab_full(self) -> np.ndarray:
+        # settle a couple of frames after a pattern change
+        for _ in range(2):
+            cap = self.camera.capture()
+        cap = self.camera.capture()
+        if cap is None:
+            cap = self.camera.capture()
+        if cap is None:
+            raise CalibrationError("camera returned no frame")
+        self.last_full = cap.image
+        self.last_preview = downscale(cap.image, self.preview_w, self.preview_h)
+        return cap.image
+
+    def apply_exposure_fields(self, fields: int) -> None:
+        self.exposure_fields = int(fields)
+        seconds = field_exposure_seconds(self.exposure_fields,
+                                         float(self.cfg["timing"].get("field_hz", 59.94)))
+        if hasattr(self.camera, "set_exposure_s"):
+            self.camera.set_exposure_s(seconds)
+        else:
+            self.camera.exposure_override_s = seconds
+
+    def apply_gain(self, gain: float) -> None:
+        self.analogue_gain = float(gain)
+        if hasattr(self.camera, "set_analogue_gain"):
+            self.camera.set_analogue_gain(self.analogue_gain)
+
+    # ---- calibration ---------------------------------------------------
+    def run_geometry_calibration(self) -> dict:
+        """Flash ChArUco, fiducials, white and black; save the model."""
+        self.calib_metrics = {"status": "running", "step": "charuco"}
+        self.show_pattern("charuco")
+        charuco_cap = self.grab_full()
+        H, geo = geometry_from_charuco(charuco_cap, self.layout)
+        self.calib_metrics.update(geo)
+        self.calib_metrics["step"] = "fiducials"
+        self.show_pattern("white")
+        white_cap = self.grab_full()
+        if H is None:
+            H = homography_from_fiducials(white_cap, self.layout)
+            geo["method"] = "fiducials"
+        if H is None:
+            self.calib_metrics.update({"status": "fail", "ok": False,
+                                       "reasons": ["could not find fiducials or ChArUco corners"]})
+            return self.calib_metrics
+        self.calib_metrics["step"] = "black"
+        self.show_pattern("black")
+        black_cap = self.grab_full()
+        white = rectify(white_cap, H, self.layout)
+        black = rectify(black_cap, H, self.layout)
+        k1 = float(geo.get("k1") or 0.0)
+        gamma = float(self.cfg["calibration"].get("crt_gamma", 2.2))
+        calib = Calibration(H, black, white, gamma, bool(self.cfg["calibration"].get("apply_gamma", True)),
+                            dist_k1=k1, camera_size=(white_cap.shape[1], white_cap.shape[0]),
+                            metrics=dict(geo))
+        metrics = evaluate_calibration(calib, self.layout)
+        metrics["status"] = "pass" if metrics["ok"] else "fail"
+        metrics["step"] = "done"
+        calib.metrics = metrics
+        path = Path(self.cfg["paths"]["calibration"])
+        calib.save(path)
+        self.calib = calib
+        self.calib_metrics = metrics
+        self.show_pattern("charuco")
+        self.grab_preview()
+        log.info("geometry calibration %s -> %s", metrics["status"], path)
+        return metrics
+
+    def run_tone_calibration(self) -> dict:
+        if self.calib is None:
+            path = Path(self.cfg["paths"]["calibration"])
+            if path.exists():
+                self.calib = Calibration.load(path, bool(self.cfg["calibration"].get("apply_gamma", True)))
+            else:
+                self.run_geometry_calibration()
+        if self.calib is None:
+            return {"status": "fail", "reasons": ["geometry calibration missing"]}
+        self.show_pattern("stepwedge")
+        cap = self.grab_full()
+        rect = self.calib.rectify_capture(cap, self.layout)
+        tone = calibrate_tone(rect, self.layout)
+        self.calib.tone_lut = tone.lut
+        self.calib.crt_gamma = float(tone.gamma)
+        path = Path(self.cfg["paths"]["calibration"])
+        self.calib.save(path)
+        info = {"status": "pass" if tone.rms < 0.15 else "fail",
+                "gamma": tone.gamma, "rms": tone.rms,
+                "measured": tone.measured.tolist(), "targets": tone.targets.tolist()}
+        self.tone_info = info
+        return info
+
+    # ---- batch run -----------------------------------------------------
+    def start_run(self, src: str | Path | None = None) -> None:
+        if self._run_thread and self._run_thread.is_alive():
+            return
+        path = Path(src or self.input_path or "")
+        if not path.exists():
+            self._run_error = f"input not found: {path}"
+            self.monitor.status = "fail"
+            return
+        from ..source import probe
+        info = probe(str(path))
+        n_frames = info.n_frames or max(1, int(round(info.duration * float(info.fps))))
+        self.monitor.start(time.monotonic(), n_frames, len(self.cfg["passes"]["sequence"]))
+        self.control = JobControl(self)
+        self._run_error = None
+
+        def worker():
+            pipe = Pipeline(self.cfg, display=self.display, camera=self.camera, clock=self.clock)
+            try:
+                pipe.process(path, control=self.control)
+                if not self.control.stopped:
+                    self.monitor.finished = True
+                    self.monitor.status = "done"
+            except Exception as e:
+                self._run_error = str(e)
+                if self.control and self.control.stopped:
+                    self.monitor.status = "stopped"
+                else:
+                    self.monitor.status = "fail"
+                log.exception("batch run failed")
+            finally:
+                pipe.close()
+
+        self._run_thread = threading.Thread(target=worker, name="crtpass-run", daemon=True)
+        self._run_thread.start()
+
+    def pause_run(self) -> None:
+        if self.control:
+            if self.monitor.paused:
+                self.control.resume()
+            else:
+                self.control.pause()
+
+    def stop_run(self) -> None:
+        if self.control:
+            self.control.stop()
+
+    def close(self) -> None:
+        self.stop_run()
+        try:
+            self.camera.close()
+        except Exception:
+            pass
+        try:
+            self.display.close()
+        except Exception:
+            pass

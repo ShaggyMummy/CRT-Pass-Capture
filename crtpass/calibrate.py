@@ -36,27 +36,58 @@ class Calibration:
     white: np.ndarray               # rectified white field
     crt_gamma: float = 1.0
     apply_gamma: bool = True
+    dist_k1: float = 0.0            # optional radial distortion (camera space)
+    camera_size: tuple[int, int] | None = None  # (width, height) of captures
+    tone_lut: np.ndarray | None = None         # 256-entry captured->linear map
+    metrics: dict | None = None
+
+    def undistort(self, capture: np.ndarray) -> np.ndarray:
+        """Undo a mild radial distortion before the homography, if k1 is set."""
+        if not self.dist_k1 or abs(self.dist_k1) < 1e-8:
+            return capture
+        h, w = capture.shape[:2]
+        k1 = float(self.dist_k1)
+        cam = np.array([[w, 0, w / 2.0], [0, w, h / 2.0], [0, 0, 1]], dtype=np.float32)
+        dist = np.array([k1, 0, 0, 0, 0], dtype=np.float32)
+        return cv2.undistort(capture.astype(np.float32), cam, dist)
+
+    def rectify_capture(self, capture: np.ndarray, layout: Layout) -> np.ndarray:
+        """Undistort (optional) then warp the camera image into display space."""
+        from .geometry import rectify
+        return rectify(self.undistort(capture), self.homography, layout)
 
     def correct(self, rectified: np.ndarray) -> np.ndarray:
         denom = self.white - self.black
         denom = np.where(np.abs(denom) < 1e-3, 1e-3, denom)
         lin = np.clip((rectified - self.black) / denom, 0.0, 1.0)
-        if self.apply_gamma and self.crt_gamma and self.crt_gamma != 1.0:
+        if self.tone_lut is not None:
+            idx = np.clip(np.round(lin * 255.0), 0, 255).astype(np.int32)
+            lin = self.tone_lut[idx]
+        elif self.apply_gamma and self.crt_gamma and self.crt_gamma != 1.0:
             lin = lin ** (1.0 / self.crt_gamma)
         return lin.astype(np.float32)
 
     def save(self, path: str | Path) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(path, homography=self.homography, black=self.black, white=self.white,
-                            meta=json.dumps({"crt_gamma": self.crt_gamma}))
+        meta = {"crt_gamma": self.crt_gamma, "dist_k1": float(self.dist_k1),
+                "camera_size": list(self.camera_size) if self.camera_size else None,
+                "metrics": self.metrics or {}}
+        payload = dict(homography=self.homography, black=self.black, white=self.white,
+                       meta=json.dumps(meta))
+        if self.tone_lut is not None:
+            payload["tone_lut"] = np.asarray(self.tone_lut, dtype=np.float32)
+        np.savez_compressed(path, **payload)
 
     @classmethod
     def load(cls, path: str | Path, apply_gamma: bool = True) -> "Calibration":
         z = np.load(path)
         meta = json.loads(str(z["meta"]))
+        size = meta.get("camera_size")
+        lut = z["tone_lut"] if "tone_lut" in z.files else None
         return cls(z["homography"], z["black"], z["white"], float(meta.get("crt_gamma", 1.0)),
-                   apply_gamma)
+                   apply_gamma, float(meta.get("dist_k1", 0.0)),
+                   tuple(size) if size else None, lut, meta.get("metrics") or None)
 
 
 def _field_check(cap: np.ndarray, layout: Layout, level: float):
@@ -114,3 +145,100 @@ def identity_calibration(layout: Layout) -> Calibration:
     return Calibration(np.eye(3, dtype=np.float32),
                        np.zeros((layout.height, layout.width), np.float32),
                        np.ones((layout.height, layout.width), np.float32), 1.0, False)
+
+
+def uniformity_metric(white: np.ndarray, black: np.ndarray, layout: Layout) -> float:
+    """1 − (std/mean) of the content-area (white − black) field. 1.0 is perfectly flat."""
+    x, y, w, h = layout.content_rect
+    field = (white - black)[y:y + h, x:x + w]
+    mean = float(np.mean(field))
+    if mean <= 1e-4:
+        return 0.0
+    return float(max(0.0, 1.0 - float(np.std(field)) / mean))
+
+
+def reprojection_rmse(src: np.ndarray, dst: np.ndarray, H: np.ndarray) -> float:
+    """RMS pixel error of ``src`` points mapped by homography H onto ``dst``."""
+    src = np.asarray(src, dtype=np.float32).reshape(-1, 1, 2)
+    dst = np.asarray(dst, dtype=np.float32).reshape(-1, 2)
+    if len(src) == 0:
+        return float("inf")
+    proj = cv2.perspectiveTransform(src, H).reshape(-1, 2)
+    err = np.linalg.norm(proj - dst, axis=1)
+    return float(np.sqrt(np.mean(err ** 2)))
+
+
+def estimate_radial_k1(camera_pts: np.ndarray, display_pts: np.ndarray, H: np.ndarray,
+                       image_size: tuple[int, int]) -> float:
+    """Cheap one-parameter radial fit: search k1 that minimises homography RMSE.
+
+    ``H`` maps camera pixels to display pixels. A small |k1| is typical of a
+    well-aligned CRT capture; larger values flag lens / tube curvature.
+    """
+    w, h = image_size
+    cam = np.array([[w, 0, w / 2.0], [0, w, h / 2.0], [0, 0, 1]], dtype=np.float32)
+    pts = np.asarray(camera_pts, dtype=np.float32).reshape(-1, 1, 2)
+    best_k, best_err = 0.0, reprojection_rmse(camera_pts, display_pts, H)
+    for k1 in np.linspace(-0.4, 0.4, 17):
+        dist = np.array([k1, 0, 0, 0, 0], dtype=np.float32)
+        und = cv2.undistortPoints(pts, cam, dist, P=cam).reshape(-1, 2)
+        # refit H after undistorting the observed points
+        H2, _ = cv2.findHomography(und, np.asarray(display_pts, dtype=np.float32), method=0)
+        if H2 is None:
+            continue
+        err = reprojection_rmse(und, display_pts, H2)
+        if err < best_err:
+            best_k, best_err = float(k1), err
+    return best_k
+
+
+def geometry_from_charuco(capture: np.ndarray, layout: Layout
+                          ) -> tuple[np.ndarray | None, dict]:
+    """Homography + metrics from a ChArUco capture. Falls back to fiducials."""
+    from .patterns import charuco_object_points, detect_charuco
+
+    info: dict = {"method": "charuco", "corners": 0, "rmse": None}
+    detected = detect_charuco(capture)
+    H = None
+    if detected is not None:
+        cam_pts, ids = detected
+        obj = charuco_object_points(ids, width=layout.width, height=layout.height, layout=layout)
+        # drop ids that were not on the reference board (mapped to 0,0)
+        keep = np.linalg.norm(obj, axis=1) > 1.0
+        cam_pts, obj = cam_pts[keep], obj[keep]
+        info["corners"] = int(len(cam_pts))
+        if len(cam_pts) >= 6:
+            H, _ = cv2.findHomography(cam_pts, obj, method=0)
+            if H is not None:
+                info["rmse"] = reprojection_rmse(cam_pts, obj, H)
+                info["k1"] = estimate_radial_k1(cam_pts, obj, H, (capture.shape[1], capture.shape[0]))
+    if H is None:
+        H = homography_from_fiducials(capture, layout)
+        info["method"] = "fiducials"
+        if H is not None:
+            from .geometry import find_fiducials
+            pts = find_fiducials(capture, layout)
+            if pts is not None:
+                info["rmse"] = reprojection_rmse(pts, layout.fiducial_centers, H)
+                info["corners"] = 4
+    return H, info
+
+
+def evaluate_calibration(calib: Calibration, layout: Layout,
+                         rmse_limit: float = 4.0, uniformity_min: float = 0.55) -> dict:
+    """Pass/fail summary used by the touchscreen calibration tab."""
+    uni = uniformity_metric(calib.white, calib.black, layout)
+    metrics = dict(calib.metrics or {})
+    rmse = metrics.get("rmse")
+    reasons = []
+    if rmse is not None and rmse > rmse_limit:
+        reasons.append(f"reprojection RMSE {rmse:.2f}px > {rmse_limit:.1f}px")
+    if uni < uniformity_min:
+        reasons.append(f"uniformity {uni:.2f} < {uniformity_min:.2f}")
+    x, y, w, h = layout.content_rect
+    contrast = float(np.median(calib.white[y:y + h, x:x + w] - calib.black[y:y + h, x:x + w]))
+    if contrast < 0.02:
+        reasons.append("white/black contrast too low")
+    metrics.update({"uniformity": uni, "contrast": contrast, "ok": not reasons,
+                    "reasons": reasons})
+    return metrics

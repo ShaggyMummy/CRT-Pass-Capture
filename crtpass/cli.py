@@ -1,4 +1,4 @@
-"""Command line interface: crtpass run | watch | calibrate | demo"""
+"""Command line interface: crtpass run | watch | calibrate | demo | ui"""
 from __future__ import annotations
 
 import argparse
@@ -72,6 +72,16 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--stale-every", type=int, default=0,
                    help="inject a stale camera frame every N captures")
 
+    u = sub.add_parser("ui", help="800x480 DSI touchscreen: align, calibrate, tone, batch monitor")
+    u.add_argument("-c", "--config")
+    u.add_argument("--sim", action="store_true", help="force simulator display and camera")
+    u.add_argument("--display", default="auto",
+                   help="auto | labwc | window | headless")
+    u.add_argument("--headless", action="store_true", help="SDL dummy driver, no visible windows")
+    u.add_argument("--input", help="source video for the RUN tab")
+    u.add_argument("--screenshot", help="write 800x480 tab PNGs to this directory and exit")
+    u.add_argument("--frames", type=int, default=None, help="exit after N UI frames (tests)")
+
     a = ap.parse_args(argv)
     _log(a.verbose)
 
@@ -136,6 +146,15 @@ def main(argv: list[str] | None = None) -> int:
                       f"{cam.dropped_injected} dropped frames")
             print(probe_summary(res.output))
         return 0
+
+    if a.cmd == "ui":
+        over = {}
+        if a.sim:
+            over = {"backend": {"display": "simulator", "camera": "simulator"}}
+        cfg = load_config(a.config, over or None)
+        from .ui.app import run_ui
+        return run_ui(cfg, sim=a.sim, display=a.display, headless=a.headless or bool(a.screenshot),
+                      input_path=a.input, screenshot_dir=a.screenshot, frames=a.frames)
     return 1
 
 

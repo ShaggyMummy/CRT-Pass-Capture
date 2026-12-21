@@ -47,6 +47,8 @@ class Picamera2Camera(Camera):
         self.clock = clock
         self.exposure_s = float(cfg.get("exposure_us", 8000)) / 1e6
         self.exposure_override_s = None
+        self.analogue_gain = float(cfg.get("analogue_gain", 1.0))
+        self._preview_mode = False
         self.save_raw = bool(cfg.get("save_raw_dng", False))
         self.raw_dir = Path(cfg.get("raw_dir", "work/raw"))
         self.counter = 0
@@ -78,6 +80,19 @@ class Picamera2Camera(Camera):
         self.cam.start()
         for _ in range(3):  # let the locked controls take effect
             self.cam.capture_request().release()
+
+    def set_exposure_s(self, seconds: float) -> None:
+        self.exposure_s = float(seconds)
+        self.exposure_override_s = float(seconds)
+        self._apply_exposure()
+
+    def set_analogue_gain(self, gain: float) -> None:
+        self.analogue_gain = float(max(0.1, gain))
+        self.cam.set_controls({"AnalogueGain": self.analogue_gain})
+
+    def preview(self):
+        """One live-view frame. Uses the same locked still path; the UI downscales."""
+        return self.capture()
 
     def _apply_exposure(self) -> None:
         expo_us = int(round((self.exposure_override_s or self.exposure_s) * 1e6))

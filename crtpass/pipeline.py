@@ -39,17 +39,19 @@ class JobResult:
 class Pipeline:
     """Holds the display, camera and calibration across jobs."""
 
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, display=None, camera=None, clock=None):
         self.cfg = cfg
         d = cfg["display"]
         self.layout = Layout(int(d["width"]), int(d["height"]), marker_bits=MARKER_CELLS)
         sim = cfg["backend"]["display"] == "simulator" or cfg["backend"]["camera"] == "simulator"
-        self.clock = VirtualClock() if sim else RealClock()
-        self.display = make_display(cfg["backend"]["display"], d, self.clock)
+        self.clock = clock if clock is not None else (VirtualClock() if sim else RealClock())
+        self.display = display if display is not None else make_display(cfg["backend"]["display"], d, self.clock)
         cam_cfg = dict(cfg["camera"])
         if cfg["backend"]["camera"] == "simulator":
             cam_cfg.update(cfg["simulator"])
-        self.camera = make_camera(cfg["backend"]["camera"], cam_cfg, self.clock, self.display)
+        self.camera = camera if camera is not None else make_camera(
+            cfg["backend"]["camera"], cam_cfg, self.clock, self.display)
+        self._owns_hw = display is None and camera is None
         t = cfg["timing"]
         self.stats = StrategyStats()
         trig = None
@@ -92,7 +94,14 @@ class Pipeline:
         return self.calib
 
     # ---- one job ---------------------------------------------------------
-    def process(self, src: str | Path, out: str | Path | None = None) -> JobResult:
+    def process(self, src: str | Path, out: str | Path | None = None,
+                control=None) -> JobResult:
+        """Process one source file.
+
+        ``control`` is an optional object with ``wait_if_paused()``, ``stopped``
+        and ``on_pass(frame_index, pass_index, pass_name, source, capture, screen)``
+        used by the touchscreen run monitor. Existing callers omit it.
+        """
         t0 = time.monotonic()
         src = Path(src)
         info = probe(str(src))
@@ -117,7 +126,11 @@ class Pipeline:
         try:
             for idx, rgb in enumerate(iter_frames(str(src), info.width, info.height)):
                 passes = {}
-                for step in frame_steps(idx, rgb, self.sequence):
+                for p_i, step in enumerate(frame_steps(idx, rgb, self.sequence)):
+                    if control is not None:
+                        control.wait_if_paused()
+                        if getattr(control, "stopped", False):
+                            raise RuntimeError("capture stopped from the touchscreen")
                     screen = self.layout.compose(step.image, encode(step.pass_name, idx),
                                                  (info.width, info.height))
                     label = f"frame {idx} pass {step.pass_name}"
@@ -127,8 +140,11 @@ class Pipeline:
                         return r.ok, r.reason
 
                     cap = self.strategy.acquire(screen, check, label)
-                    rect = calib.correct(verifier.rectify(cap))
+                    rect = calib.correct(calib.rectify_capture(cap, self.layout)
+                                         if calib.homography is not None else verifier.rectify(cap))
                     passes[step.pass_name] = extract_content(rect, self.layout, info.width, info.height)
+                    if control is not None:
+                        control.on_pass(idx, p_i, step.pass_name, step.image, cap, screen)
                 comp = combine_rgb(passes) if composite_ok else None
                 writer.write_frame(passes, comp)
                 if exr:
@@ -146,5 +162,6 @@ class Pipeline:
                          str(exr_dir) if exr_dir else None, self.cfg["calibration"]["enabled"])
 
     def close(self) -> None:
-        self.camera.close()
-        self.display.close()
+        if getattr(self, "_owns_hw", True):
+            self.camera.close()
+            self.display.close()
