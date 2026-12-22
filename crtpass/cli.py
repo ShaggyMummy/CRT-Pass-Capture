@@ -156,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
             from .display.labwc import SETUP_TEXT
             from .display.pi_desktop import install_pi_desktop
             print(SETUP_TEXT)
-            installed = install_pi_desktop()
+            installed = install_pi_desktop(apply_live=True)
             for key, path in installed.items():
                 print(f"{key}: {path}")
             return 0

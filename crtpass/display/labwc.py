@@ -55,9 +55,9 @@ SETUP_TEXT = """CRT-Pass labwc dual-display setup (Pi 3B+)
 
    Or copy docs/labwc-rc.xml into ~/.config/labwc/rc.xml.
 
-3. Keep the on-screen keyboard off the CRT during capture:
-     pkill -x squeekboard
-   The window rule above also pins squeekboard to DSI-1 if it respawns.
+3. squeekboard is a layer-shell surface, so a labwc window rule cannot move it.
+   Setup hides its autostart entry, and scripts/launch-ui.sh stops it.
+   If the keyboard still appears: raspi-config nonint do_osk 1
 
 4. Launch from a terminal on the labwc session:
      python -m crtpass ui -c config.pi.example.yaml --display labwc --input inbox/clip.mov

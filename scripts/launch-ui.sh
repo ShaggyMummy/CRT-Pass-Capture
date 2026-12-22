@@ -8,5 +8,7 @@ if [[ -f .venv/bin/activate ]]; then
   source .venv/bin/activate
 fi
 export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland}"
+# squeekboard is a layer-shell surface; labwc window rules cannot move it.
+pkill -x squeekboard >/dev/null 2>&1 || true
 mkdir -p work
 exec python -m crtpass ui -c config.pi.example.yaml --display labwc >> work/ui.log 2>&1

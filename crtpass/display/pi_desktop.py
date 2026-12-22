@@ -2,22 +2,56 @@
 
 Makes ``DSI-1`` the primary display, keeps ``Composite-1`` as the CRT output,
 pins the Pi panel to the touchscreen, and installs a one-tap launcher.
-Existing config files are backed up once before the first edit.
+Non-empty config files are backed up once before the first edit.
 """
 from __future__ import annotations
 
 import os
 import shutil
 import stat
+import subprocess
 from pathlib import Path
 
 from .labwc import RC_XML
 
 KANSHI_CONFIG = """# CRT-Pass: DSI-1 is the primary touchscreen; Composite-1 is the CRT.
+# Modes are omitted so each output keeps its preferred mode
+# (DSI-1 800x480, Composite-1 720x480).
 profile {
-    output DSI-1 enable position 0,0 mode 800x480
-    output Composite-1 enable position 800,0 mode 720x480
+    output DSI-1 enable position 0,0
+    output Composite-1 enable position 800,0
 }
+"""
+
+AUTOSTART_MARK = "# CRT-Pass display layout"
+AUTOSTART_CMD = "wlr-randr --output DSI-1 --pos 0,0 --output Composite-1 --pos 800,0"
+
+PANEL_TEXT = "[panel]\nmonitor=DSI-1\n"
+
+PCMANFM_COMPOSITE = """[*]
+wallpaper_mode=color
+desktop_bg=#000000
+desktop_fg=#000000
+show_documents=0
+show_trash=0
+show_mounts=0
+"""
+
+PCMANFM_DSI = """[*]
+wallpaper_mode=color
+desktop_bg=#1a1e22
+desktop_fg=#e8eae4
+show_documents=0
+show_trash=0
+show_mounts=0
+"""
+
+SQUEEKBOARD_HIDDEN = """[Desktop Entry]
+Type=Application
+Name=Squeekboard
+Comment=Disabled by CRT-Pass so the on-screen keyboard stays off the CRT
+Hidden=true
+X-GNOME-Autostart-enabled=false
 """
 
 DESKTOP_NAME = "CRT-Pass-Capture.desktop"
@@ -35,8 +69,8 @@ def _home(home: str | Path | None = None) -> Path:
 
 
 def backup_once(path: Path) -> Path | None:
-    """Copy ``path`` to ``path.crtpass.bak`` the first time we edit it."""
-    if not path.exists():
+    """Copy a non-empty ``path`` to ``path.crtpass.bak`` the first time we edit it."""
+    if not path.exists() or path.stat().st_size == 0:
         return None
     bak = path.with_name(path.name + ".crtpass.bak")
     if not bak.exists():
@@ -46,8 +80,9 @@ def backup_once(path: Path) -> Path | None:
 
 def _write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    backup_once(path)
-    path.write_text(text)
+    if not path.exists() or path.read_text() != text:
+        backup_once(path)
+        path.write_text(text)
     return path
 
 
@@ -55,10 +90,10 @@ def install_kanshi(home: Path) -> Path:
     return _write(home / ".config" / "kanshi" / "config", KANSHI_CONFIG)
 
 
-def install_panel(home: Path) -> Path:
-    path = home / ".config" / "wf-panel-pi.ini"
-    backup_once(path)
-    lines = path.read_text().splitlines() if path.exists() else ["[panel]"]
+def _panel_text(path: Path) -> str:
+    if not path.exists() or path.stat().st_size == 0:
+        return PANEL_TEXT
+    lines = path.read_text().splitlines()
     if not any(line.strip().startswith("[") for line in lines):
         lines.insert(0, "[panel]")
     out = []
@@ -81,22 +116,70 @@ def install_panel(home: Path) -> Path:
     if not seen:
         if not any(l.strip().lower() == "[panel]" for l in out):
             out.insert(0, "[panel]")
-        # insert after [panel]
-        inserted = False
         final = []
+        inserted = False
         for line in out:
             final.append(line)
             if not inserted and line.strip().lower() == "[panel]":
                 final.append("monitor=DSI-1")
                 inserted = True
         out = final
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(out).rstrip() + "\n")
-    return path
+    return "\n".join(out).rstrip() + "\n"
+
+
+def install_panel(home: Path) -> dict[str, Path]:
+    """Write both the trixie panel path and the legacy fallback."""
+    paths = {
+        "panel": home / ".config" / "wf-panel-pi" / "wf-panel-pi.ini",
+        "panel_legacy": home / ".config" / "wf-panel-pi.ini",
+    }
+    written = {}
+    for key, path in paths.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = _panel_text(path)
+        if not path.exists() or path.read_text() != text:
+            backup_once(path)
+            path.write_text(text)
+        written[key] = path
+    return written
 
 
 def install_labwc(home: Path) -> Path:
     return _write(home / ".config" / "labwc" / "rc.xml", RC_XML)
+
+
+def install_labwc_autostart(home: Path) -> Path:
+    path = home / ".config" / "labwc" / "autostart"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    backup_once(path)
+    existing = path.read_text() if path.exists() else "#!/bin/sh\n"
+    if AUTOSTART_MARK not in existing:
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        existing += f"{AUTOSTART_MARK}\n{AUTOSTART_CMD} &\n"
+    path.write_text(existing)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def install_pcmanfm(home: Path) -> dict[str, Path]:
+    base = home / ".config" / "pcmanfm" / "LXDE-pi"
+    composite = _write(base / "desktop-items-Composite-1.conf", PCMANFM_COMPOSITE)
+    dsi = _write(base / "desktop-items-DSI-1.conf", PCMANFM_DSI)
+    return {"pcmanfm_composite": composite, "pcmanfm_dsi": dsi}
+
+
+def install_squeekboard_block(home: Path, apply_live: bool = False) -> Path:
+    path = _write(home / ".config" / "autostart" / "squeekboard.desktop", SQUEEKBOARD_HIDDEN)
+    if apply_live:
+        if shutil.which("gsettings"):
+            subprocess.run(
+                ["gsettings", "set", "org.gnome.desktop.a11y.applications",
+                 "screen-keyboard-enabled", "false"],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["pkill", "-x", "squeekboard"], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return path
 
 
 def desktop_entry(root: Path) -> str:
@@ -131,14 +214,18 @@ def install_launchers(home: Path, root: Path | None = None) -> dict[str, Path]:
     return {"desktop": desktop, "applications": apps, "launcher": launch}
 
 
-def install_pi_desktop(home: str | Path | None = None, root: str | Path | None = None) -> dict:
-    """Install kanshi, panel, labwc rules and launchers. Safe to run twice."""
+def install_pi_desktop(home: str | Path | None = None, root: str | Path | None = None,
+                       apply_live: bool = False) -> dict:
+    """Install display, panel, desktop and launcher files. Safe to run twice."""
     home_path = _home(home)
     root_path = Path(root) if root else repo_root()
     result = {
         "kanshi": str(install_kanshi(home_path)),
-        "panel": str(install_panel(home_path)),
         "labwc": str(install_labwc(home_path)),
+        "autostart": str(install_labwc_autostart(home_path)),
+        "squeekboard": str(install_squeekboard_block(home_path, apply_live=apply_live)),
     }
+    result.update({k: str(v) for k, v in install_panel(home_path).items()})
+    result.update({k: str(v) for k, v in install_pcmanfm(home_path).items()})
     result.update({k: str(v) for k, v in install_launchers(home_path, root_path).items()})
     return result
