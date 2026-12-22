@@ -43,6 +43,12 @@ DEFAULTS: dict = {
                   "stale_frames": [], "drop_every": 0, "seed": 1},
     "watch": {"poll_s": 2.0, "stable_checks": 2,
               "extensions": [".mp4", ".mov", ".mkv", ".avi", ".mxf"]},
+    "ui": {"width": 800, "height": 480, "preview_fps": 24,
+           "preview_width": 480, "preview_height": 360,
+           "crt_output": "Composite-1", "touch_output": "DSI-1",
+           "crt_position": [0, 0], "touch_position": [720, 0],
+           "crt_size": [720, 480], "touch_size": [800, 480],
+           "overscan": {"left": 0, "right": 0, "top": 0, "bottom": 0}},
 }
 
 PATH_KEYS = set(DEFAULTS["paths"]) | {"camera.raw_dir"}

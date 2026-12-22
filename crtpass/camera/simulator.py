@@ -31,6 +31,9 @@ class SimulatedCamera(Camera):
         self.fps = float(cfg.get("fps", 60.0))
         self.period = 1.0 / self.fps
         self.exposure_s = float(cfg.get("exposure_us", 8000)) / 1e6
+        self.analogue_gain = float(cfg.get("analogue_gain", 1.0))
+        self.mono_method = str(cfg.get("mono", "LUMA"))
+        self.contrast = float(cfg.get("contrast", 1.0))
         self.blur_sigma = float(cfg.get("blur_sigma", 1.0))
         self.gamma = float(cfg.get("phosphor_gamma", 2.2))
         self.noise_sigma = float(cfg.get("noise_sigma", 0.003))
@@ -91,9 +94,53 @@ class SimulatedCamera(Camera):
                                   borderValue=self.surround ** self.gamma)
         if self.blur_sigma > 0:
             cam = cv2.GaussianBlur(cam, (0, 0), self.blur_sigma)
+        if self.analogue_gain and self.analogue_gain != 1.0:
+            cam = cam * float(self.analogue_gain)
         if self.noise_sigma > 0:
             cam = cam + self.rng.normal(0, self.noise_sigma, cam.shape).astype(np.float32)
+        if self.contrast and self.contrast != 1.0:
+            cam = (cam - 0.5) * float(self.contrast) + 0.5
         return np.clip(cam, 0, 1).astype(np.float32)
+
+    def preview(self):
+        """Render the current CRT state without advancing the capture schedule."""
+        from ..strategy import Capture
+        img = self.render(self.clock.now())
+        # fast-decimate to a 4:3 preview so the UI thread never blends full frames
+        import cv2
+        small = cv2.resize(img, (480, 360), interpolation=cv2.INTER_AREA)
+        return Capture(small, timestamp_ns=int(self.clock.now() * 1e9),
+                       meta={"preview": True, "main": False, "exposure_s": self.current_exposure_s})
+
+    def preview_main(self):
+        """Full simulated capture at the configured camera resolution."""
+        from ..strategy import Capture
+        img = self.render(self.clock.now())
+        return Capture(img, timestamp_ns=int(self.clock.now() * 1e9),
+                       meta={"preview": True, "main": True, "exposure_s": self.current_exposure_s})
+
+    def set_exposure_s(self, seconds: float) -> None:
+        self.exposure_s = float(seconds)
+        self.exposure_override_s = float(seconds)
+
+    def set_analogue_gain(self, gain: float) -> None:
+        self.analogue_gain = float(max(0.1, gain))
+
+    def apply_ui_settings(self, settings) -> None:
+        """Simulator accepts resolution / fps / mono changes without hardware."""
+        self.mono_method = str(getattr(settings, "mono", self.mono_method))
+        self.contrast = float(getattr(settings, "contrast", self.contrast))
+        w, h = int(settings.width), int(settings.height)
+        if (w, h) != (self.width, self.height) and w >= 160 and h >= 120:
+            self.width, self.height = w, h
+            self.H_display_to_cam = self._build_homography(self.display.width, self.display.height)
+        fps = float(getattr(settings, "fps", self.fps) or self.fps)
+        if fps > 0:
+            self.fps = fps
+            self.period = 1.0 / self.fps
+        if not getattr(settings, "ae_auto", False):
+            self.set_exposure_s(float(settings.exposure_s))
+        self.set_analogue_gain(float(settings.analogue_gain))
 
     def capture(self) -> Capture | None:
         # wait for the next sensor frame to be ready

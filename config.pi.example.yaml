@@ -1,0 +1,50 @@
+# Raspberry Pi 3B+ dual-display labwc configuration.
+# Composite-1 drives the Curtis CRT; DSI-1 is the 7" 800×480 touchscreen.
+paths:
+  inbox: inbox
+  outbox: outbox
+  work: work
+  done: inbox/done
+  failed: inbox/failed
+  calibration: work/calibration.npz
+
+backend:
+  display: kms
+  camera: picamera2
+
+display:
+  width: 720
+  height: 480          # use 240 for progressive 240p
+  refresh_hz: 59.94
+  driver: pygame
+  sdl_driver: wayland  # labwc session; kmsdrm is for console-only capture
+
+camera:
+  width: 1640          # IMX219 full-sensor 4:3 2×2 binned
+  height: 1232
+  fps: 30
+  exposure_us: 16683   # ~1 NTSC field; the UI also offers 1/2/4/6 field locks
+  analogue_gain: 1.0
+  colour_gains: [1.0, 1.0]
+  buffer_count: 2
+  sensor_mode: {output_size: [1640, 1232], bit_depth: 10}
+
+ui:
+  width: 800
+  height: 480
+  preview_fps: 24
+  preview_width: 480
+  preview_height: 360
+  preview_lores: [640, 480]   # Picamera2 YUV420 lores stream for live ALIGN/CALIB
+  crt_output: Composite-1
+  touch_output: DSI-1
+  crt_position: [0, 0]
+  touch_position: [720, 0]
+  crt_size: [720, 480]
+  touch_size: [800, 480]
+  overscan:              # Composite-1 safe-area margins in pixels
+    left: 0
+    right: 0
+    top: 0
+    bottom: 0
+    # UI SAVE writes work/overscan.json; that sidecar overrides these values.

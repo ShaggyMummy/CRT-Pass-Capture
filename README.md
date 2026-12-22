@@ -32,6 +32,8 @@ Other commands:
 python -m crtpass run INPUT.mov -c config.yaml [-o OUT.mkv] [--exr]
 python -m crtpass calibrate -c config.yaml
 python -m crtpass watch -c config.yaml          # hot-folder daemon (--once scans and exits)
+python -m crtpass ui --sim                      # 800×480 touch UI on a desktop window
+python -m crtpass ui --sim --headless --screenshot docs/ui   # write tab PNGs and exit
 ```
 
 Needs `ffmpeg`/`ffprobe` on PATH.
@@ -81,7 +83,12 @@ flowchart LR
 | `crtpass/writers/exr.py` | optional EXR sequence (float32) through ffmpeg's EXR encoder |
 | `crtpass/pipeline.py` | one job end to end |
 | `crtpass/watcher.py` | hot-folder daemon |
-| `crtpass/cli.py` | `run`, `watch`, `calibrate`, `demo` |
+| `crtpass/cli.py` | `run`, `watch`, `calibrate`, `demo`, `ui` |
+| `crtpass/patterns.py` | alignment, ChArUco, ramp and step-wedge patterns |
+| `crtpass/scopes.py` | luma histogram, waveform, clipping and Laplacian focus meter |
+| `crtpass/tone.py` | step-wedge tone curve and 256-entry LUT |
+| `crtpass/monitor.py` | batch-run counters, progress, elapsed time and ETA |
+| `crtpass/ui/` | 800×480 six-tab touchscreen (camera, align, calib, tone, run, clips) |
 
 ## How a pass is captured
 
@@ -132,6 +139,93 @@ homography, and stores the rectified white and black fields for flat-field corre
 missing. Calibration captures are checked by field brightness, so a stale frame can't
 corrupt them. Delete the file to recalibrate after moving the camera.
 
+The touchscreen **CALIB** and **TONE** tabs extend the same `.npz`: ChArUco corners
+refine the homography and a mild radial `k1`, white/black fields still supply the
+flat-field, and a step-wedge writes a 256-entry tone LUT. Older calibration files
+without those extra keys still load.
+
+## 7" touchscreen UI (labwc dual display)
+
+The Pi 3B+ can drive both outputs at once under **labwc** (Wayland):
+
+| Output | Role | Mode | Position |
+|---|---|---|---|
+| `Composite-1` | Curtis RTO68M B&W CRT | `720×480i @ 59.94 Hz` (or `720×240` 240p) | `0,0` |
+| `DSI-1` | official 7" capacitive panel (`ft5x06`) | `800×480 @ 60.03 Hz` | `720,0` |
+
+```bash
+# on the Pi, inside the labwc session
+python -m crtpass ui -c config.pi.example.yaml --display labwc --input inbox/clip.mov
+```
+
+`--display labwc` opens two borderless SDL2 windows titled `CRT-Pass Composite-1`
+and `CRT-Pass DSI-1`. Wayland ignores `SDL_VIDEO_WINDOW_POS`, and
+`pygame.display.set_mode` can own only one window, so labwc window rules move
+each titled surface onto the named output and fullscreen it. Install the rules
+once:
+
+```bash
+python -m crtpass ui --labwc-setup
+# or: scripts/setup-pi-desktop.sh
+```
+
+`--labwc-setup` / `--install-desktop` backs up non-empty existing files, makes
+**DSI-1** the primary display at `0,0`, leaves **Composite-1** at `800,0`,
+writes both trixie `~/.config/wf-panel-pi/wf-panel-pi.ini` and the legacy
+`~/.config/wf-panel-pi.ini`, writes pcmanfm desktop items under both
+`~/.config/pcmanfm/default/` (trixie) and `~/.config/pcmanfm/LXDE-pi/`,
+paints Composite-1 black with an empty desktop folder, points DSI-1 at
+`~/Desktop`, hides
+squeekboard, and adds a one-tap `CRT-Pass Capture` icon. kanshi keeps each
+output's preferred mode; labwc autostart also runs `wlr-randr` at login.
+Reload or reboot, then launch from the touchscreen. **EXIT** returns to the desktop.
+
+The Curtis CRT is **4:3**. `720×480` and `720×240` composite frames use
+non-square pixels (PAR 8:9 and 4:9). Alignment patterns are drawn in square
+pixels and scaled to the framebuffer so grids, Siemens stars and ChArUco
+squares look square on the tube. The DSI preview panes letterbox those CRT
+images into a 4:3 viewport instead of stretching them into wide boxes.
+
+Live preview runs on a background latest-frame thread. ALIGN/CALIB target
+about 24 fps; Composite-1 is redrawn only when the pattern or overscan
+changes. Picamera2 live view uses a 640×480 YUV420 `lores` Y plane;
+full `1640×1232` is kept for calibration and capture shots.
+
+The CAMERA tab shows the full main-stream capture, scaled with area
+interpolation, so focus and mono quality match the recorded frame. ALIGN
+overscan and rotation each have a LOCK; RST skips locked controls and the
+locks are saved in `work/overscan.json`. CALIB Auto-Calibrate is a closed
+loop that averages frames and writes the solved `CORNERS`, `CURVE` and
+`TONE` values into the same controls Joshua can edit by hand.
+
+The ALIGN tab camera overlay blends the live Pi Camera v2 / simulator
+frame with the CRT pattern. If Picamera2 is unavailable, set
+`backend.camera: v4l2` to preview through OpenCV/V4L2.
+
+Curtis overscan: ALIGN has L/R/T/B steppers, fine rotation, **RST** and **SAVE**.
+Margins shrink the active picture into a 4:3 safe rectangle on Composite-1 with
+black outside it; rotation turns that safe-area image and leaves a black surround.
+SAVE writes `work/overscan.json` and reloads on the next launch; `ui.overscan`
+in the YAML is the fallback.
+
+Six tabs: **CAMERA | ALIGN | CALIB | TONE | RUN | CLIPS**
+
+1. **CAMERA** — shutter, ISO/gain, resolution, fps, contrast, sharpness, EV, AWB, AE auto/manual, and mono method (`LUMA` / `GREEN` / `RED` / `BLUE` / `AVG`). SAVE writes `work/camera.json`.
+2. **ALIGN** — grid / Siemens star / focus bars / corners / ChArUco, camera overlay, overscan L/R/T/B, fine rotation (`0.05°` / `0.5°`), RST and SAVE.
+3. **CALIB** — `AUTO | CURVE | CORNERS`. Auto-Calibrate averages frames, solves corners/curve/tone into the live controls, and can be cancelled. Manual values save to `work/manual_calib.json`.
+4. **TONE** — step-wedge LUT plus `-`/`+` steppers for black, white, gamma, contrast, lift, gain and exposure, with RESET and SAVE (`work/tone.json`).
+5. **RUN** — source vs capture, counters, ETA, Pause and Stop. With no `--input`, a procedural SMPTE-style colour-bar demo is used.
+6. **CLIPS** — outbox browser (newest first) with Play/Pause, Prev/Next and Loop in a 4:3 pane.
+
+Simulator / CI (no Pi, no CRT):
+
+```bash
+python -m crtpass ui --sim                         # windowed 800×480 UI
+python -m crtpass ui --sim --display window
+SDL_VIDEODRIVER=dummy python -m crtpass ui --sim --headless --frames 2
+python -m crtpass ui --sim --headless --screenshot docs/ui
+```
+
 ## Simulator
 
 The simulated CRT keeps a short history of displayed frames. The simulated camera:
@@ -145,11 +239,15 @@ The simulated CRT keeps a short history of displayed frames. The simulated camer
 
 It uses a virtual clock, so runs are fast and deterministic for a given seed.
 
-## Raspberry Pi setup (Pi 3B+, not yet verified on hardware)
+## Raspberry Pi setup (Pi 3B+)
 
-Target hardware (from Hardware): **Raspberry Pi 3B+**, **Curtis RTO68M** 5 inch B&W NTSC
-composite CRT, **Raspberry Pi HQ Camera** (SC0261, IMX477, 12.3 MP, rolling shutter,
-12-bit RAW, long exposures), manual CS/C lens, Adafruit #2881 TRRS-to-RCA cable.
+Verified capture bench: **Raspberry Pi 3B+ Rev 1.3**, Debian 13 (trixie, aarch64),
+**labwc**, **Curtis RTO68M** B&W NTSC composite CRT on `Composite-1`, official 7"
+DSI touchscreen on `DSI-1`, **Pi Camera Module v2** (IMX219, 8 MP) at **1640×1232**.
+See `config.pi.example.yaml`. The HQ Camera (IMX477) keys in `config.example.yaml`
+still work; only the sensor size changes.
+
+Earlier notes below still apply to composite bring-up.
 
 Composite output on the Pi 3B+ (Raspberry Pi documentation):
 
@@ -180,9 +278,9 @@ progressive 240p is better for capture is still open.
 Software:
 
 ```bash
-sudo apt install python3-picamera2 ffmpeg
+sudo apt install python3-picamera2 python3-pygame ffmpeg
 python3 -m venv --system-site-packages .venv   # so the apt picamera2 is visible
-.venv/bin/pip install numpy opencv-python-headless pyyaml
+.venv/bin/pip install numpy opencv-python-headless pyyaml pygame
 ```
 
 Set `backend.display: kms` and `backend.camera: picamera2`. The display backend uses
@@ -222,6 +320,7 @@ See `config.example.yaml`. Every key has a default in `crtpass/config.py`.
 | `output` | `pass_pix_fmt` (gray16le or gray), `copy_audio`, `exr`, `suffix` |
 | `simulator` | `blur_sigma`, `phosphor_gamma`, `noise_sigma`, `keystone`, `persistence_s`, `stale_every`, `stale_frames`, `drop_every`, `seed` |
 | `watch` | `poll_s`, `stable_checks`, `extensions` |
+| `ui` | `width`, `height`, `preview_fps`, `preview_width`, `preview_height`, `crt_output`, `touch_output`, `crt_position`, `touch_position`, `crt_size`, `touch_size` |
 
 ## Open hardware questions (for Hardware)
 

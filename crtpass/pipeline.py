@@ -23,6 +23,33 @@ from .writers.mkv import MkvWriter
 log = logging.getLogger(__name__)
 
 
+def _apply_tone_sidecar(image, cfg):
+    """Apply saved TONE tab black/white/gamma/contrast when the sidecar exists."""
+    import json
+    from pathlib import Path
+    import numpy as np
+    path = Path((cfg.get("paths") or {}).get("work", "work")) / "tone.json"
+    if not path.exists():
+        return image
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return image
+    x = np.asarray(image, dtype=np.float32)
+    black = float(data.get("black_level", 0.0))
+    white = float(data.get("white_level", 1.0))
+    span = max(1e-3, white - black)
+    x = np.clip((x - black) / span, 0.0, 1.0)
+    contrast = float(data.get("contrast", 1.0))
+    x = np.clip((x - 0.5) * contrast + 0.5, 0.0, 1.0)
+    gamma = float(data.get("gamma", 1.0) or 1.0)
+    if gamma != 1.0:
+        x = np.power(x, gamma)
+    gain = float(data.get("gain", 1.0))
+    lift = float(data.get("lift", 0.0))
+    return np.clip((x + lift) * gain, 0.0, 1.0).astype(np.float32)
+
+
 @dataclass
 class JobResult:
     source: str
@@ -39,17 +66,19 @@ class JobResult:
 class Pipeline:
     """Holds the display, camera and calibration across jobs."""
 
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, display=None, camera=None, clock=None):
         self.cfg = cfg
         d = cfg["display"]
         self.layout = Layout(int(d["width"]), int(d["height"]), marker_bits=MARKER_CELLS)
         sim = cfg["backend"]["display"] == "simulator" or cfg["backend"]["camera"] == "simulator"
-        self.clock = VirtualClock() if sim else RealClock()
-        self.display = make_display(cfg["backend"]["display"], d, self.clock)
+        self.clock = clock if clock is not None else (VirtualClock() if sim else RealClock())
+        self.display = display if display is not None else make_display(cfg["backend"]["display"], d, self.clock)
         cam_cfg = dict(cfg["camera"])
         if cfg["backend"]["camera"] == "simulator":
             cam_cfg.update(cfg["simulator"])
-        self.camera = make_camera(cfg["backend"]["camera"], cam_cfg, self.clock, self.display)
+        self.camera = camera if camera is not None else make_camera(
+            cfg["backend"]["camera"], cam_cfg, self.clock, self.display)
+        self._owns_hw = display is None and camera is None
         t = cfg["timing"]
         self.stats = StrategyStats()
         trig = None
@@ -92,14 +121,26 @@ class Pipeline:
         return self.calib
 
     # ---- one job ---------------------------------------------------------
-    def process(self, src: str | Path, out: str | Path | None = None) -> JobResult:
+    def process(self, src: str | Path, out: str | Path | None = None,
+                control=None, apply_auto_calib: bool = True) -> JobResult:
+        """Process one source file.
+
+        ``control`` is an optional object with ``wait_if_paused()``, ``stopped``
+        and ``on_pass(frame_index, pass_index, pass_name, source, capture, screen)``
+        used by the touchscreen run monitor. Existing callers omit it.
+        """
         t0 = time.monotonic()
         src = Path(src)
         info = probe(str(src))
         o = self.cfg["output"]
         out = Path(out) if out else Path(self.cfg["paths"]["outbox"]) / f"{src.stem}{o['suffix']}.mkv"
-        calib = self.ensure_calibration()
-        verifier = Verifier(self.layout, calib.homography, bool(self.cfg["verify"]["enabled"]))
+        if apply_auto_calib:
+            calib = self.ensure_calibration()
+        else:
+            calib = identity_calibration(self.layout)
+            self.calib = calib
+        verifier = Verifier(self.layout, calib.homography, bool(self.cfg["verify"]["enabled"]),
+                            camera_size=getattr(calib, "camera_size", None))
         work = Path(self.cfg["paths"]["work"])
         work.mkdir(parents=True, exist_ok=True)
 
@@ -117,18 +158,37 @@ class Pipeline:
         try:
             for idx, rgb in enumerate(iter_frames(str(src), info.width, info.height)):
                 passes = {}
-                for step in frame_steps(idx, rgb, self.sequence):
+                for p_i, step in enumerate(frame_steps(idx, rgb, self.sequence)):
+                    if control is not None:
+                        control.wait_if_paused()
+                        if getattr(control, "stopped", False):
+                            raise RuntimeError("capture stopped from the touchscreen")
                     screen = self.layout.compose(step.image, encode(step.pass_name, idx),
                                                  (info.width, info.height))
                     label = f"frame {idx} pass {step.pass_name}"
 
-                    def check(cap, p=step.pass_name, i=idx):
-                        r = verifier.check(cap, p, i)
+                    def check(cap, p=step.pass_name, i=idx, shown=screen):
+                        r = verifier.check(cap, p, i, expected=shown)
                         return r.ok, r.reason
 
                     cap = self.strategy.acquire(screen, check, label)
-                    rect = calib.correct(verifier.rectify(cap))
+                    if calib.homography is not None:
+                        warped, mask = calib.rectify_capture_masked(cap, self.layout)
+                        rect = calib.correct(warped, mask=mask)
+                    else:
+                        rect = calib.correct(verifier.rectify(cap))
+                    # UI sessions pre-compensate curve, corners and tone on the
+                    # frame sent to Composite-1. Applying those again here would
+                    # double-correct the capture. CLI runs still post-correct.
+                    if not getattr(self.display, "precompensates", False):
+                        from .manual_calib import apply_manual_calib, load_manual_calib
+                        manual = load_manual_calib(self.cfg)
+                        if manual.active():
+                            rect = apply_manual_calib(rect, manual)
+                        rect = _apply_tone_sidecar(rect, self.cfg)
                     passes[step.pass_name] = extract_content(rect, self.layout, info.width, info.height)
+                    if control is not None:
+                        control.on_pass(idx, p_i, step.pass_name, step.image, cap, screen)
                 comp = combine_rgb(passes) if composite_ok else None
                 writer.write_frame(passes, comp)
                 if exr:
@@ -146,5 +206,6 @@ class Pipeline:
                          str(exr_dir) if exr_dir else None, self.cfg["calibration"]["enabled"])
 
     def close(self) -> None:
-        self.camera.close()
-        self.display.close()
+        if getattr(self, "_owns_hw", True):
+            self.camera.close()
+            self.display.close()

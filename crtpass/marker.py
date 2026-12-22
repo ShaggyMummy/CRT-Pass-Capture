@@ -91,5 +91,5 @@ def sample_cells(rectified: np.ndarray, layout: Layout) -> list[float]:
     return vals
 
 
-def decode_frame(rectified: np.ndarray, layout: Layout) -> MarkerReading:
-    return decode_cells(sample_cells(rectified, layout))
+def decode_frame(rectified: np.ndarray, layout: Layout, min_contrast: float = 0.15) -> MarkerReading:
+    return decode_cells(sample_cells(rectified, layout), min_contrast=min_contrast)

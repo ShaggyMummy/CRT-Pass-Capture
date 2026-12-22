@@ -21,6 +21,12 @@ class RealClock(Clock):
         if seconds > 0:
             time.sleep(seconds)
 
+    def advance_to(self, t: float) -> None:
+        """Sleep until monotonic time ``t`` (no-op if that instant has passed)."""
+        delay = t - self.now()
+        if delay > 0:
+            time.sleep(delay)
+
 
 class VirtualClock(Clock):
     """Time only advances when something sleeps or a simulated device takes time."""
