@@ -95,7 +95,7 @@ class Pipeline:
 
     # ---- one job ---------------------------------------------------------
     def process(self, src: str | Path, out: str | Path | None = None,
-                control=None) -> JobResult:
+                control=None, apply_auto_calib: bool = True) -> JobResult:
         """Process one source file.
 
         ``control`` is an optional object with ``wait_if_paused()``, ``stopped``
@@ -107,7 +107,11 @@ class Pipeline:
         info = probe(str(src))
         o = self.cfg["output"]
         out = Path(out) if out else Path(self.cfg["paths"]["outbox"]) / f"{src.stem}{o['suffix']}.mkv"
-        calib = self.ensure_calibration()
+        if apply_auto_calib:
+            calib = self.ensure_calibration()
+        else:
+            calib = identity_calibration(self.layout)
+            self.calib = calib
         verifier = Verifier(self.layout, calib.homography, bool(self.cfg["verify"]["enabled"]),
                             camera_size=getattr(calib, "camera_size", None))
         work = Path(self.cfg["paths"]["work"])

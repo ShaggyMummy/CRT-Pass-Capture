@@ -169,6 +169,9 @@ class UiSession:
         self.control: JobControl | None = None
         self._run_thread: threading.Thread | None = None
         self._run_error: str | None = None
+        self._run_lock = threading.Lock()
+        self._camera_error: str | None = None
+        self.align_pattern = self.pattern_name
         self.show_pattern(self.pattern_name)
         self.start_preview_pump()
 
@@ -203,6 +206,8 @@ class UiSession:
     # ---- CRT + camera --------------------------------------------------
     def show_pattern(self, name: str) -> np.ndarray:
         self.pattern_name = name
+        if name not in ("charuco", "white", "black", "stepwedge"):
+            self.align_pattern = name
         raw = render_pattern(name, self.layout.width, self.layout.height, self.layout)
         self.pattern_raw = raw
         # Overlay reference is the frame actually shown on Composite-1.
@@ -276,26 +281,31 @@ class UiSession:
         return self._pattern_preview
 
     def compensation_preview(self, preview: np.ndarray) -> np.ndarray:
-        """Apply saved geometry/tone compensation only when AUTO COMP is ON."""
-        if not self.auto_comp or self.calib is None or preview is None:
+        """Apply saved auto calibration only when AUTO COMP is ON.
+
+        Manual CURVE / CORNERS always apply when non-zero, including while
+        AUTO COMP is OFF, so Joshua can straighten the live GRID overlay.
+        """
+        if preview is None:
             return preview
-        try:
-            # Preview is already small; rectify against a matching layout scale
-            # by upscaling to display size only when compensation is enabled.
-            # Prefer the latest camera frame, but always scale calib H / K / maps
-            # from the recorded capture size to this frame's (w, h). Lores preview
-            # is typically 640×480 while stills / calib are 1640×1232.
-            full = self.last_full if self.last_full is not None else preview
-            if full is None:
-                full = preview
-            rect, mask = self.calib.rectify_capture_masked(full, self.layout)
-            corr = self.calib.correct(rect, mask=mask)
-            if self.manual_calib.active():
-                corr = apply_manual_calib(corr, self.manual_calib)
-            return downscale(corr, self.preview_w, self.preview_h)
-        except Exception as e:
-            log.debug("compensation preview failed: %s", e)
-            return preview
+        out = preview
+        if self.auto_comp and self.calib is not None:
+            try:
+                # Prefer the latest camera frame, but always scale calib H / K / maps
+                # from the recorded capture size to this frame's (w, h). Lores preview
+                # is typically 640×480 while stills / calib are 1640×1232.
+                full = self.last_full if self.last_full is not None else preview
+                if full is None:
+                    full = preview
+                rect, mask = self.calib.rectify_capture_masked(full, self.layout)
+                corr = self.calib.correct(rect, mask=mask)
+                out = downscale(corr, self.preview_w, self.preview_h)
+            except Exception as e:
+                log.debug("compensation preview failed: %s", e)
+                out = preview
+        if self.manual_calib.active():
+            out = apply_manual_calib(out, self.manual_calib)
+        return out
 
     def set_auto_comp(self, enabled: bool) -> bool:
         self.auto_comp = bool(enabled)
@@ -386,25 +396,40 @@ class UiSession:
         return Path(self.cfg["paths"]["work"]) / "camera.json"
 
     def apply_camera_settings(self, settings: CameraSettings | None = None) -> CameraSettings:
+        previous = CameraSettings.from_dict(self.camera_settings.as_dict())
         if settings is not None:
             self.camera_settings = settings.clamp()
         s = self.camera_settings
         self.analogue_gain = float(s.analogue_gain)
-        if hasattr(self.camera, "apply_ui_settings"):
-            try:
+        pumping = self._preview_thread is not None and self._preview_thread.is_alive()
+        if pumping:
+            self.stop_preview_pump()
+        try:
+            if hasattr(self.camera, "apply_ui_settings"):
                 self.camera.apply_ui_settings(s)
-            except Exception as e:
-                log.debug("camera settings: %s", e)
-        else:
-            if hasattr(self.camera, "set_exposure_s") and not s.ae_auto:
-                self.camera.set_exposure_s(s.exposure_s)
-            if hasattr(self.camera, "set_analogue_gain"):
-                self.camera.set_analogue_gain(s.analogue_gain)
-            if hasattr(self.camera, "mono_method"):
-                self.camera.mono_method = s.mono
-            if hasattr(self.camera, "contrast"):
-                self.camera.contrast = s.contrast
-        return s
+            else:
+                if hasattr(self.camera, "set_exposure_s") and not s.ae_auto:
+                    self.camera.set_exposure_s(s.exposure_s)
+                if hasattr(self.camera, "set_analogue_gain"):
+                    self.camera.set_analogue_gain(s.analogue_gain)
+                if hasattr(self.camera, "mono_method"):
+                    self.camera.mono_method = s.mono
+                if hasattr(self.camera, "contrast"):
+                    self.camera.contrast = s.contrast
+            self._camera_error = None
+        except Exception as e:
+            log.exception("camera settings rejected")
+            self.camera_settings = previous
+            self._camera_error = f"camera mode rejected: {e}"
+            if hasattr(self.camera, "apply_ui_settings"):
+                try:
+                    self.camera.apply_ui_settings(previous)
+                except Exception:
+                    log.exception("camera revert failed")
+        finally:
+            if pumping:
+                self.start_preview_pump()
+        return self.camera_settings
 
     def save_camera_settings(self) -> Path:
         return save_camera_settings(self.camera_settings, self.camera_path())
@@ -481,45 +506,56 @@ class UiSession:
         return Path(self.cfg["paths"]["outbox"])
 
     # ---- calibration ---------------------------------------------------
+    def restore_align_pattern(self) -> None:
+        self.show_pattern(self.align_pattern or "grid")
+
     def run_geometry_calibration(self) -> dict:
         """Flash ChArUco, fiducials, white and black; save the model."""
+        restore = self.align_pattern or self.pattern_name or "grid"
         self.calib_metrics = {"status": "running", "step": "charuco"}
-        self.show_pattern("charuco")
-        charuco_cap = self.grab_full()
-        H, geo = geometry_from_charuco(charuco_cap, self.layout)
-        self.calib_metrics.update(geo)
-        self.calib_metrics["step"] = "fiducials"
-        self.show_pattern("white")
-        white_cap = self.grab_full()
-        if H is None:
-            H = homography_from_fiducials(white_cap, self.layout)
-            geo["method"] = "fiducials"
-        if H is None:
-            self.calib_metrics.update({"status": "fail", "ok": False,
-                                       "reasons": ["could not find fiducials or ChArUco corners"]})
+        try:
+            self.show_pattern("charuco")
+            charuco_cap = self.grab_full()
+            H, geo = geometry_from_charuco(charuco_cap, self.layout)
+            self.calib_metrics.update(geo)
+            self.calib_metrics["step"] = "fiducials"
+            self.show_pattern("white")
+            white_cap = self.grab_full()
+            if H is None:
+                H = homography_from_fiducials(white_cap, self.layout)
+                geo["method"] = "fiducials"
+            if H is None:
+                self.calib_metrics.update({"status": "fail", "ok": False,
+                                           "reasons": ["could not find fiducials or ChArUco corners"]})
+                return self.calib_metrics
+            self.calib_metrics["step"] = "black"
+            self.show_pattern("black")
+            black_cap = self.grab_full()
+            white = rectify(white_cap, H, self.layout)
+            black = rectify(black_cap, H, self.layout)
+            k1 = float(geo.get("k1") or 0.0)
+            gamma = float(self.cfg["calibration"].get("crt_gamma", 2.2))
+            calib = Calibration(H, black, white, gamma, bool(self.cfg["calibration"].get("apply_gamma", True)),
+                                dist_k1=k1, camera_size=(white_cap.shape[1], white_cap.shape[0]),
+                                metrics=dict(geo))
+            metrics = evaluate_calibration(calib, self.layout)
+            metrics["status"] = "pass" if metrics["ok"] else "fail"
+            metrics["step"] = "done"
+            calib.metrics = metrics
+            path = Path(self.cfg["paths"]["calibration"])
+            calib.save(path)
+            self.calib = calib
+            self.calib_metrics = metrics
+            self.grab_preview()
+            log.info("geometry calibration %s -> %s", metrics["status"], path)
+            return metrics
+        except Exception as e:
+            log.exception("geometry calibration failed")
+            self.calib_metrics.update({"status": "fail", "ok": False, "reasons": [str(e)]})
             return self.calib_metrics
-        self.calib_metrics["step"] = "black"
-        self.show_pattern("black")
-        black_cap = self.grab_full()
-        white = rectify(white_cap, H, self.layout)
-        black = rectify(black_cap, H, self.layout)
-        k1 = float(geo.get("k1") or 0.0)
-        gamma = float(self.cfg["calibration"].get("crt_gamma", 2.2))
-        calib = Calibration(H, black, white, gamma, bool(self.cfg["calibration"].get("apply_gamma", True)),
-                            dist_k1=k1, camera_size=(white_cap.shape[1], white_cap.shape[0]),
-                            metrics=dict(geo))
-        metrics = evaluate_calibration(calib, self.layout)
-        metrics["status"] = "pass" if metrics["ok"] else "fail"
-        metrics["step"] = "done"
-        calib.metrics = metrics
-        path = Path(self.cfg["paths"]["calibration"])
-        calib.save(path)
-        self.calib = calib
-        self.calib_metrics = metrics
-        self.show_pattern("charuco")
-        self.grab_preview()
-        log.info("geometry calibration %s -> %s", metrics["status"], path)
-        return metrics
+        finally:
+            self.align_pattern = restore
+            self.restore_align_pattern()
 
     def run_tone_calibration(self) -> dict:
         if self.calib is None:
@@ -545,66 +581,98 @@ class UiSession:
         return info
 
     # ---- batch run -----------------------------------------------------
+    @staticmethod
+    def is_source_file(path: str | Path | None) -> bool:
+        """True only for an explicit existing file. ``Path('')`` is ``.`` and must not count."""
+        if path is None:
+            return False
+        text = str(path).strip()
+        if text in ("", ".", "./"):
+            return False
+        try:
+            return Path(text).is_file()
+        except OSError:
+            return False
+
+    def resolve_run_source(self, src: str | Path | None = None) -> Path:
+        candidate = src if src is not None else self.input_path
+        if self.is_source_file(candidate):
+            return Path(str(candidate))
+        return self.ensure_demo_input()
+
     def start_run(self, src: str | Path | None = None) -> None:
-        if self._run_thread and self._run_thread.is_alive():
-            return
-        path = Path(src or self.input_path or "")
-        if not path.exists():
+        with self._run_lock:
+            if self._run_thread and self._run_thread.is_alive():
+                return
             try:
-                path = self.ensure_demo_input()
-                self.input_path = str(path)
+                path = self.resolve_run_source(src)
             except Exception as e:
-                self._run_error = f"input not found and demo failed: {e}"
+                self._run_error = f"demo source failed: {e}"
                 self.monitor.status = "fail"
                 return
-        if self.cfg["calibration"].get("enabled") and not self.auto_comp:
-            self._run_error = "enable AUTO COMP before batch capture"
-            self.monitor.status = "fail"
-            return
-        from ..source import probe
-        info = probe(str(path))
-        n_frames = info.n_frames or max(1, int(round(info.duration * float(info.fps))))
-        self.monitor.start(time.monotonic(), n_frames, len(self.cfg["passes"]["sequence"]))
-        self.control = JobControl(self)
-        self._run_error = None
+            if not self.is_source_file(path):
+                self._run_error = f"input not found: {path}"
+                self.monitor.status = "fail"
+                return
+            # AUTO COMP OFF skips saved auto calibration; manual curve/corners still apply.
+            if self.cfg["calibration"].get("enabled") and not self.auto_comp and not self.manual_calib.active():
+                self._run_error = "enable AUTO COMP before batch capture"
+                self.monitor.status = "fail"
+                return
+            from ..source import probe
+            info = probe(str(path))
+            n_frames = info.n_frames or max(1, int(round(info.duration * float(info.fps))))
+            self.monitor.start(time.monotonic(), n_frames, len(self.cfg["passes"]["sequence"]))
+            self.control = JobControl(self)
+            self._run_error = None
+            apply_auto = bool(self.auto_comp)
 
-        def worker():
-            self.stop_preview_pump()
-            pipe = Pipeline(self.cfg, display=self.display, camera=self.camera, clock=self.clock)
-            try:
-                pipe.process(path, control=self.control)
-                if not self.control.stopped:
-                    self.monitor.finished = True
-                    self.monitor.status = "done"
-            except Exception as e:
-                self._run_error = str(e)
-                if self.control and self.control.stopped:
-                    self.monitor.status = "stopped"
-                else:
-                    self.monitor.status = "fail"
-                log.exception("batch run failed")
-            finally:
-                pipe.close()
-                if hasattr(self.camera, "enter_preview"):
+            def worker():
+                self.stop_preview_pump()
+                pipe = Pipeline(self.cfg, display=self.display, camera=self.camera, clock=self.clock)
+                try:
+                    pipe.process(path, control=self.control, apply_auto_calib=apply_auto)
+                    if self.control and not self.control.stopped:
+                        self.monitor.finished = True
+                        self.monitor.status = "done"
+                except Exception as e:
+                    self._run_error = str(e)
+                    if self.control and self.control.stopped:
+                        self.monitor.status = "stopped"
+                    else:
+                        self.monitor.status = "fail"
+                    log.exception("batch run failed")
+                finally:
                     try:
-                        self.camera.enter_preview()
+                        pipe.close()
                     except Exception:
-                        pass
-                self.start_preview_pump()
+                        log.exception("pipeline close failed")
+                    if hasattr(self.camera, "enter_preview"):
+                        try:
+                            self.camera.enter_preview()
+                        except Exception:
+                            pass
+                    self.start_preview_pump()
 
-        self._run_thread = threading.Thread(target=worker, name="crtpass-run", daemon=True)
-        self._run_thread.start()
+            self._run_thread = threading.Thread(target=worker, name="crtpass-run", daemon=True)
+            self._run_thread.start()
 
     def pause_run(self) -> None:
-        if self.control:
-            if self.monitor.paused:
-                self.control.resume()
-            else:
-                self.control.pause()
+        with self._run_lock:
+            if self.control:
+                if self.monitor.paused:
+                    self.control.resume()
+                else:
+                    self.control.pause()
 
     def stop_run(self) -> None:
-        if self.control:
-            self.control.stop()
+        with self._run_lock:
+            control = self.control
+            thread = self._run_thread
+        if control:
+            control.stop()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
 
     def close(self) -> None:
         self.stop_preview_pump()

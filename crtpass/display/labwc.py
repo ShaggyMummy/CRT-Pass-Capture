@@ -21,6 +21,8 @@ RC_XML = """<?xml version="1.0"?>
 <labwc_config>
   <!-- CRT-Pass dual-display rules. Merge into ~/.config/labwc/rc.xml
        and reload with: kill -HUP $(pidof labwc) -->
+  <!-- Keep the 7-inch panel touch mapped to the touchscreen output. -->
+  <touch mapToOutput="DSI-1"/>
   <windowRules>
     <windowRule title="CRT-Pass Composite-1" serverDecoration="no"
                 skipTaskbar="yes" skipWindowSwitcher="yes">
@@ -42,13 +44,14 @@ RC_XML = """<?xml version="1.0"?>
 
 SETUP_TEXT = """CRT-Pass labwc dual-display setup (Pi 3B+)
 
-1. Confirm outputs:
-     wlr-randr
-   Expect Composite-1 at 0,0 (720x480 or 720x240) and DSI-1 at 720,0 (800x480).
-
-2. Install the window rules (once):
+1. One-time touchscreen appliance setup (backs up existing configs):
      python -m crtpass ui --labwc-setup
-     kill -HUP $(pidof labwc)
+   This makes DSI-1 the primary display at 0,0, puts the panel on DSI-1,
+   installs the desktop / menu launcher, and keeps Composite-1 at 720x480.
+
+2. Confirm outputs after reload:
+     wlr-randr
+   Expect DSI-1 at 0,0 (800x480) and Composite-1 at 800,0 (720x480 or 720x240).
 
    Or copy docs/labwc-rc.xml into ~/.config/labwc/rc.xml.
 

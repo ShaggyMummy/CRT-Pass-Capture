@@ -83,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
     u.add_argument("--frames", type=int, default=None, help="exit after N UI frames (tests)")
     u.add_argument("--labwc-setup", action="store_true",
                    help="print labwc dual-display setup and install window rules")
+    u.add_argument("--install-desktop", action="store_true",
+                   help="make DSI-1 primary and install the touchscreen launcher")
 
     a = ap.parse_args(argv)
     _log(a.verbose)
@@ -150,11 +152,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if a.cmd == "ui":
-        if a.labwc_setup:
-            from .display.labwc import SETUP_TEXT, install_user_rc
+        if a.labwc_setup or a.install_desktop:
+            from .display.labwc import SETUP_TEXT
+            from .display.pi_desktop import install_pi_desktop
             print(SETUP_TEXT)
-            path = install_user_rc()
-            print(f"labwc rules: {path}")
+            installed = install_pi_desktop()
+            for key, path in installed.items():
+                print(f"{key}: {path}")
             return 0
         over = {}
         if a.sim:

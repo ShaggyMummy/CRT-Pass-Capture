@@ -30,6 +30,7 @@ Notes to verify on the Pi:
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -62,9 +63,13 @@ class Picamera2Camera(Camera):
         self.cam = Picamera2()
         self._main_size = (int(cfg.get("width", 2028)), int(cfg.get("height", 1520)))
         lores = cfg.get("preview_lores") or (640, 480)
-        self._lores_size = (int(lores[0]), int(lores[1]))
+        self._lores_request = (int(lores[0]), int(lores[1]))
+        self._lores_size = self._lores_for(self._main_size)
+        self._use_lores = self._lores_size is not None
         self._sensor_mode = dict(cfg["sensor_mode"]) if cfg.get("sensor_mode") else None
         self._buffer_count = int(cfg.get("buffer_count", 2))
+        self._cam_lock = threading.RLock()
+        self.fps = float(cfg.get("fps", 30.0))
         if self.save_raw:
             self.raw_dir.mkdir(parents=True, exist_ok=True)
         # start in live-preview mode: full main stream plus a cheap lores Y plane
@@ -87,10 +92,31 @@ class Picamera2Camera(Camera):
         for _ in range(3):  # let the locked controls take effect
             self.cam.capture_request().release()
 
+    @staticmethod
+    def _even(n: int) -> int:
+        n = int(n)
+        return n if n % 2 == 0 else max(2, n - 1)
+
+    def _lores_for(self, main_size: tuple[int, int]) -> tuple[int, int] | None:
+        """YUV420 lores must be even and no larger than the main stream."""
+        mw, mh = int(main_size[0]), int(main_size[1])
+        lw, lh = self._lores_request
+        lw, lh = min(lw, mw), min(lh, mh)
+        lw, lh = self._even(lw), self._even(lh)
+        if lw < 2 or lh < 2:
+            return None
+        # If lores would match main, read the main stream instead of a second plane.
+        if lw >= mw and lh >= mh:
+            return None
+        return (lw, lh)
+
     def _configure_preview(self) -> None:
+        self._lores_size = self._lores_for(self._main_size)
+        self._use_lores = self._lores_size is not None
         kwargs = {"main": {"format": "RGB888", "size": self._main_size},
-                  "lores": {"format": "YUV420", "size": self._lores_size},
                   "buffer_count": self._buffer_count}
+        if self._use_lores:
+            kwargs["lores"] = {"format": "YUV420", "size": self._lores_size}
         if self._sensor_mode:
             kwargs["sensor"] = self._sensor_mode
         self.cam.configure(self.cam.create_video_configuration(**kwargs))
@@ -107,26 +133,28 @@ class Picamera2Camera(Camera):
         self._preview_mode = False
 
     def enter_preview(self) -> None:
-        if self._preview_mode:
-            return
-        self.cam.stop()
-        self._configure_preview()
-        if getattr(self, "_controls", None):
-            self.cam.set_controls(self._controls)
-        self._applied_exposure_us = None
-        self._apply_exposure()
-        self.cam.start()
+        with self._cam_lock:
+            if self._preview_mode:
+                return
+            self.cam.stop()
+            self._configure_preview()
+            if getattr(self, "_controls", None):
+                self.cam.set_controls(self._controls)
+            self._applied_exposure_us = None
+            self._apply_exposure()
+            self.cam.start()
 
     def enter_still(self) -> None:
-        if not self._preview_mode:
-            return
-        self.cam.stop()
-        self._configure_still()
-        if getattr(self, "_controls", None):
-            self.cam.set_controls(self._controls)
-        self._applied_exposure_us = None
-        self._apply_exposure()
-        self.cam.start()
+        with self._cam_lock:
+            if not self._preview_mode:
+                return
+            self.cam.stop()
+            self._configure_still()
+            if getattr(self, "_controls", None):
+                self.cam.set_controls(self._controls)
+            self._applied_exposure_us = None
+            self._apply_exposure()
+            self.cam.start()
 
     def set_exposure_s(self, seconds: float) -> None:
         self.exposure_s = float(seconds)
@@ -139,56 +167,81 @@ class Picamera2Camera(Camera):
 
     def apply_ui_settings(self, settings) -> None:
         """Apply CAMERA-tab controls. Resolution changes reconfigure the streams."""
-        self.mono_method = str(getattr(settings, "mono", self.mono_method))
-        size = (int(settings.width), int(settings.height))
-        reconfig = size != tuple(self._main_size)
-        if reconfig:
-            self.cam.stop()
-            self._main_size = size
-        try:
-            controls = {
-                "AeEnable": bool(settings.ae_auto),
-                "AwbEnable": bool(settings.awb_auto),
-                "AnalogueGain": float(settings.analogue_gain),
-            }
-            if not settings.ae_auto:
-                controls["ExposureTime"] = int(round(float(settings.exposure_s) * 1e6))
-            for key, attr in (("Contrast", "contrast"), ("Sharpness", "sharpness"),
-                              ("ExposureValue", "ev")):
-                if key in getattr(self.cam, "camera_controls", {}):
-                    controls[key] = float(getattr(settings, attr))
-            self.cam.set_controls(controls)
-            self.analogue_gain = float(settings.analogue_gain)
-            self.exposure_s = float(settings.exposure_s)
-            self.exposure_override_s = None if settings.ae_auto else float(settings.exposure_s)
-            self._applied_exposure_us = None
-        except Exception as e:
-            log.debug("picamera2 UI controls: %s", e)
-        if reconfig:
-            if self._preview_mode:
-                self._configure_preview()
-            else:
-                self._configure_still()
-            self.cam.start()
+        with self._cam_lock:
+            prev_size = tuple(self._main_size)
+            prev_lores = self._lores_size
+            prev_preview = self._preview_mode
+            prev_fps = self.fps
+            self.mono_method = str(getattr(settings, "mono", self.mono_method))
+            size = (self._even(int(settings.width)), self._even(int(settings.height)))
+            reconfig = size != tuple(self._main_size)
+            try:
+                if reconfig:
+                    self.cam.stop()
+                    self._main_size = size
+                    if prev_preview:
+                        self._configure_preview()
+                    else:
+                        self._configure_still()
+                    self.cam.start()
+                controls = {
+                    "AeEnable": bool(settings.ae_auto),
+                    "AwbEnable": bool(settings.awb_auto),
+                    "AnalogueGain": float(settings.analogue_gain),
+                }
+                if not settings.ae_auto:
+                    controls["ExposureTime"] = int(round(float(settings.exposure_s) * 1e6))
+                fps = float(getattr(settings, "fps", self.fps) or self.fps)
+                if fps > 0:
+                    frame_us = int(round(1e6 / fps))
+                    controls["FrameDurationLimits"] = (frame_us, frame_us)
+                    self.fps = fps
+                for key, attr in (("Contrast", "contrast"), ("Sharpness", "sharpness"),
+                                  ("ExposureValue", "ev")):
+                    if key in getattr(self.cam, "camera_controls", {}):
+                        controls[key] = float(getattr(settings, attr))
+                self.cam.set_controls(controls)
+                self.analogue_gain = float(settings.analogue_gain)
+                self.exposure_s = float(settings.exposure_s)
+                self.exposure_override_s = None if settings.ae_auto else float(settings.exposure_s)
+                self._applied_exposure_us = None
+            except Exception:
+                log.exception("picamera2 rejected camera mode %s; reverting to %s", size, prev_size)
+                try:
+                    self.cam.stop()
+                except Exception:
+                    pass
+                self._main_size = prev_size
+                self._lores_size = prev_lores
+                self.fps = prev_fps
+                if prev_preview:
+                    self._configure_preview()
+                else:
+                    self._configure_still()
+                self.cam.start()
+                raise
 
     def preview(self):
         """Live view: Y plane for LUMA, main RGB when a channel/AVG method is selected."""
         if not self._preview_mode:
             self.enter_preview()
-        req = self.cam.capture_request()
-        try:
-            md = req.get_metadata()
-            if needs_color_preview(self.mono_method):
-                arr = req.make_array("main")
-                gray = _to_gray(arr, self.mono_method)
-            else:
-                arr = req.make_array("lores")
-                h, w = self._lores_size[1], self._lores_size[0]
-                gray = _to_gray(np.asarray(arr)[:h, :w], "LUMA")
-        finally:
-            req.release()
+        with self._cam_lock:
+            req = self.cam.capture_request()
+            try:
+                md = req.get_metadata()
+                use_lores = (self._use_lores and self._lores_size is not None
+                             and not needs_color_preview(self.mono_method))
+                if use_lores:
+                    arr = req.make_array("lores")
+                    h, w = self._lores_size[1], self._lores_size[0]
+                    gray = _to_gray(np.asarray(arr)[:h, :w], "LUMA")
+                else:
+                    arr = req.make_array("main")
+                    gray = _to_gray(arr, self.mono_method)
+            finally:
+                req.release()
         ts = md.get("SensorTimestamp")
-        meta = {"preview": True, "lores": not needs_color_preview(self.mono_method),
+        meta = {"preview": True, "lores": bool(self._use_lores and not needs_color_preview(self.mono_method)),
                 "mono": self.mono_method}
         if ts is not None:
             meta["exposure_start_s"] = ts / 1e9
@@ -204,19 +257,20 @@ class Picamera2Camera(Camera):
     def capture(self) -> Capture | None:
         if self._preview_mode:
             self.enter_still()
-        self._apply_exposure()
-        req = self.cam.capture_request()  # waits for the next completed frame
-        try:
-            arr = req.make_array("main")
-            md = req.get_metadata()
-            self.counter += 1
-            if self.save_raw:
-                try:
-                    req.save_dng(str(self.raw_dir / f"capture_{self.counter:07d}.dng"))
-                except Exception as e:  # RAW is optional; never fail the job for it
-                    log.warning("DNG save failed: %s", e)
-        finally:
-            req.release()
+        with self._cam_lock:
+            self._apply_exposure()
+            req = self.cam.capture_request()  # waits for the next completed frame
+            try:
+                arr = req.make_array("main")
+                md = req.get_metadata()
+                self.counter += 1
+                if self.save_raw:
+                    try:
+                        req.save_dng(str(self.raw_dir / f"capture_{self.counter:07d}.dng"))
+                    except Exception as e:  # RAW is optional; never fail the job for it
+                        log.warning("DNG save failed: %s", e)
+            finally:
+                req.release()
         gray = _to_gray(arr, self.mono_method)
         del arr
         ts = md.get("SensorTimestamp")
@@ -226,5 +280,6 @@ class Picamera2Camera(Camera):
         return Capture(gray, timestamp_ns=ts, meta=meta)
 
     def close(self) -> None:
-        self.cam.stop()
-        self.cam.close()
+        with self._cam_lock:
+            self.cam.stop()
+            self.cam.close()

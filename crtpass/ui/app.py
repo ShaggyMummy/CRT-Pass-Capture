@@ -85,6 +85,8 @@ class TouchApp:
                    active=(name == self.mode))
             for i, name in enumerate(T.TABS)
         ]
+        self.exit_btn = Button(pygame.Rect(T.UI_W - 78, T.UI_H - T.STATUS_H + 2, 72, 28),
+                               "EXIT", "app:exit", danger=True)
         s = self.session
         cs = s.camera_settings
         # CAMERA
@@ -245,6 +247,9 @@ class TouchApp:
             self._on_press((int(event.x * T.UI_W), int(event.y * T.UI_H)))
 
     def _on_press(self, pos) -> None:
+        if getattr(self, "exit_btn", None) is not None and self.exit_btn.hit(pos):
+            self._do("app:exit")
+            return
         for tab in self.tabs:
             if tab.hit(pos):
                 self.set_mode(tab.label)
@@ -276,7 +281,8 @@ class TouchApp:
         elif mode == "TONE":
             self.session.show_pattern("stepwedge")
         elif mode == "CALIB":
-            self.session.show_pattern("charuco")
+            # Keep the ALIGN pattern on Composite-1 until a calibration pass runs.
+            self.session.restore_align_pattern()
         elif mode == "CAMERA":
             self.session.show_pattern(self.session.pattern_name or "grid")
         elif mode == "CLIPS":
@@ -284,8 +290,19 @@ class TouchApp:
         self._ensure_widgets()
 
     def _do(self, action: str) -> None:
+        try:
+            self._dispatch(action)
+        except Exception as e:
+            log.exception("UI action %s failed", action)
+            self._status = f"error: {e}"
+
+    def _dispatch(self, action: str) -> None:
         s = self.session
         if action == "noop":
+            return
+        if action == "app:exit":
+            self.session.stop_run()
+            self.running = False
             return
         if action.startswith("tab:"):
             self.set_mode(action.split(":", 1)[1])
@@ -323,7 +340,7 @@ class TouchApp:
             self._ensure_widgets()
         elif action == "run:start":
             s.start_run()
-            self._status = "batch run started"
+            self._status = s._run_error or "batch run started"
         elif action == "run:pause":
             s.pause_run()
         elif action == "run:stop":
@@ -406,7 +423,7 @@ class TouchApp:
             self._status = f"camera saved {path.name}"
             return
         s.apply_camera_settings(cs)
-        self._status = f"{cs.shutter_label}  ISO {cs.iso}  {cs.mono}"
+        self._status = s._camera_error or f"{s.camera_settings.shutter_label}  ISO {s.camera_settings.iso}  {s.camera_settings.mono}"
         self._ensure_widgets()
 
     def _do_corners(self, action: str) -> None:
@@ -575,6 +592,11 @@ class TouchApp:
             xy = s.manual_calib.corners.get(self.corner, [0, 0])
             surf.blit(_font(22).render(
                 f"{self.corner}   X {xy[0]:+.0f}   Y {xy[1]:+.0f}", True, T.TEXT), (16, 344))
+            marks = {"TL": (dest.x + 10, dest.y + 10), "TR": (dest.right - 10, dest.y + 10),
+                     "BL": (dest.x + 10, dest.bottom - 10), "BR": (dest.right - 10, dest.bottom - 10)}
+            for name, pt in marks.items():
+                color = T.AMBER if name == self.corner else T.MUTED
+                pygame.draw.circle(surf, color, pt, 8 if name == self.corner else 5, 0 if name == self.corner else 1)
         self.calib.draw(surf)
 
     def _draw_tone(self, surf: pygame.Surface) -> None:
@@ -601,7 +623,7 @@ class TouchApp:
         snap = s.monitor.snapshot(time.monotonic())
         if s.last_source is not None:
             left = s.last_source
-        elif not s.input_path:
+        elif not s.is_source_file(s.input_path):
             left = s.demo_frame()
         else:
             left = np.zeros((120, 160), np.float32)
@@ -614,7 +636,7 @@ class TouchApp:
         pygame.draw.rect(surf, T.PANEL, bar, border_radius=4)
         pygame.draw.rect(surf, T.ACCENT, (bar.x, bar.y, int(bar.w * snap["progress"]), bar.h),
                          border_radius=4)
-        src = "DEMO BARS" if not s.input_path else Path(s.input_path).name
+        src = "DEMO BARS" if not s.is_source_file(s.input_path) else Path(s.input_path).name
         info = (f"{src}   frame {snap['frame_index']+1}/{snap['total_frames']}   "
                 f"pass {snap['pass_name'] or '—'}   "
                 f"ETA {snap['eta_hms']}   {snap['status']}")
@@ -653,7 +675,10 @@ class TouchApp:
         comp = "COMP ON" if self.session.auto_comp else "COMP OFF"
         text = (f"{mode}  {self.session.display_mode}  {self.session.layout.width}x"
                 f"{self.session.layout.height}  {comp}  {extra}")
-        surf.blit(_font(20).render(text, True, T.MUTED), (10, y + 7))
+        surf.blit(_font(20).render(text[:62], True, T.MUTED), (10, y + 7))
+        exit_btn = getattr(self, "exit_btn", None)
+        if exit_btn is not None:
+            exit_btn.draw(surf)
 
     def save_png(self, path: str | Path) -> Path:
         path = Path(path)
@@ -753,7 +778,8 @@ def _write_screenshots(app: TouchApp, out: Path) -> None:
             app.tick_preview()
         if mode == "CALIB":
             app.session.run_geometry_calibration()
-            app.tick_preview()
+            for _ in range(4):
+                app.tick_preview()
         if mode == "TONE":
             app.session.run_tone_calibration()
             app.tick_preview()

@@ -2,6 +2,7 @@
 <labwc_config>
   <!-- CRT-Pass dual-display rules. Merge into ~/.config/labwc/rc.xml
        and reload with: kill -HUP $(pidof labwc) -->
+  <touch mapToOutput="DSI-1"/>
   <windowRules>
     <windowRule title="CRT-Pass Composite-1" serverDecoration="no"
                 skipTaskbar="yes" skipWindowSwitcher="yes">

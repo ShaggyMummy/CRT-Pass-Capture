@@ -32,6 +32,7 @@ def test_rc_xml_routes_both_outputs():
     assert "MoveToOutput" in RC_XML
     assert "ToggleFullscreen" in RC_XML
     assert "squeekboard" in RC_XML
+    assert 'mapToOutput="DSI-1"' in RC_XML
 
 
 def test_write_and_install_rc(tmp_path):

@@ -166,13 +166,15 @@ once:
 
 ```bash
 python -m crtpass ui --labwc-setup
-kill -HUP $(pidof labwc)
-pkill -x squeekboard          # keep the OSK off the CRT during capture
+# or: scripts/setup-pi-desktop.sh
 ```
 
-The rules live in `docs/labwc-rc.xml`. `--labwc-setup` writes
-`~/.config/labwc/rc.xml` when that file is absent, otherwise
-`~/.config/labwc/crtpass-rc.xml` for a manual merge.
+`--labwc-setup` / `--install-desktop` backs up existing files, makes **DSI-1**
+the primary display at `0,0`, leaves **Composite-1** at `800,0` `720x480`,
+puts `wf-panel-pi` on DSI-1, installs labwc window rules (including touch
+mapped to DSI-1), and adds a one-tap `CRT-Pass Capture` icon on the Desktop
+and in the start menu. Reload labwc / kanshi or reboot, then launch from the
+touchscreen. **EXIT** on the UI returns to the desktop.
 
 The Curtis CRT is **4:3**. `720×480` and `720×240` composite frames use
 non-square pixels (PAR 8:9 and 4:9). Alignment patterns are drawn in square

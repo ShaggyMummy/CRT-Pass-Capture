@@ -119,6 +119,22 @@ class SimulatedCamera(Camera):
     def set_analogue_gain(self, gain: float) -> None:
         self.analogue_gain = float(max(0.1, gain))
 
+    def apply_ui_settings(self, settings) -> None:
+        """Simulator accepts resolution / fps / mono changes without hardware."""
+        self.mono_method = str(getattr(settings, "mono", self.mono_method))
+        self.contrast = float(getattr(settings, "contrast", self.contrast))
+        w, h = int(settings.width), int(settings.height)
+        if (w, h) != (self.width, self.height) and w >= 160 and h >= 120:
+            self.width, self.height = w, h
+            self.H_display_to_cam = self._build_homography(self.display.width, self.display.height)
+        fps = float(getattr(settings, "fps", self.fps) or self.fps)
+        if fps > 0:
+            self.fps = fps
+            self.period = 1.0 / self.fps
+        if not getattr(settings, "ae_auto", False):
+            self.set_exposure_s(float(settings.exposure_s))
+        self.set_analogue_gain(float(settings.analogue_gain))
+
     def capture(self) -> Capture | None:
         # wait for the next sensor frame to be ready
         # a long exposure cannot finish sooner than the exposure length
