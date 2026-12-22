@@ -167,8 +167,8 @@ class Pipeline:
                                                  (info.width, info.height))
                     label = f"frame {idx} pass {step.pass_name}"
 
-                    def check(cap, p=step.pass_name, i=idx):
-                        r = verifier.check(cap, p, i)
+                    def check(cap, p=step.pass_name, i=idx, shown=screen):
+                        r = verifier.check(cap, p, i, expected=shown)
                         return r.ok, r.reason
 
                     cap = self.strategy.acquire(screen, check, label)
@@ -177,11 +177,15 @@ class Pipeline:
                         rect = calib.correct(warped, mask=mask)
                     else:
                         rect = calib.correct(verifier.rectify(cap))
-                    from .manual_calib import apply_manual_calib, load_manual_calib
-                    manual = load_manual_calib(self.cfg)
-                    if manual.active():
-                        rect = apply_manual_calib(rect, manual)
-                    rect = _apply_tone_sidecar(rect, self.cfg)
+                    # UI sessions pre-compensate curve, corners and tone on the
+                    # frame sent to Composite-1. Applying those again here would
+                    # double-correct the capture. CLI runs still post-correct.
+                    if not getattr(self.display, "precompensates", False):
+                        from .manual_calib import apply_manual_calib, load_manual_calib
+                        manual = load_manual_calib(self.cfg)
+                        if manual.active():
+                            rect = apply_manual_calib(rect, manual)
+                        rect = _apply_tone_sidecar(rect, self.cfg)
                     passes[step.pass_name] = extract_content(rect, self.layout, info.width, info.height)
                     if control is not None:
                         control.on_pass(idx, p_i, step.pass_name, step.image, cap, screen)

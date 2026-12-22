@@ -29,11 +29,11 @@ from ..pipeline import Pipeline
 from ..camera.settings import (CameraSettings, load_camera_settings, save_camera_settings)
 from ..clips import ClipPlayer
 from ..demo_bars import render_colorbars, write_demo_clip
-from ..manual_calib import (ManualCalib, apply_manual_calib, load_manual_calib,
-                            save_manual_calib)
+from ..manual_calib import ManualCalib, load_manual_calib, save_manual_calib
 from ..mono import to_mono
-from ..overscan import (COARSE_ROT_DEG, FINE_ROT_DEG, Overscan, OverscanDisplay,
-                        apply_overscan, load_overscan, save_overscan)
+from ..overscan import (COARSE_ROT_DEG, FINE_ROT_DEG, Overscan,
+                        load_overscan, save_overscan)
+from ..precompensate import PrecompensateDisplay
 from ..scopes import downscale, field_exposure_seconds
 from ..tone import calibrate_tone
 
@@ -51,6 +51,8 @@ class _MirrorDisplay:
 
     def show(self, frame):
         self.inner.show(frame)
+        # Workers must not touch SDL. DualWindowHost queues the frame and the
+        # UI thread presents it.
         self.host.present_crt(frame)
 
     def close(self):
@@ -115,9 +117,7 @@ class UiSession:
         self.crt_host = crt_host
         self.overscan = load_overscan(cfg)
         self.align_border = True
-        self.display = OverscanDisplay(self._open_display(),
-                                       get_overscan=lambda: self.overscan,
-                                       draw_border=lambda: self.align_border)
+        self.display = PrecompensateDisplay(self._open_display(), self._precomp_state)
         cam_cfg = dict(cfg["camera"])
         if cfg["backend"]["camera"] == "simulator":
             cam_cfg.update(cfg["simulator"])
@@ -174,8 +174,26 @@ class UiSession:
         self._run_lock = threading.Lock()
         self._camera_error: str | None = None
         self.align_pattern = self.pattern_name
+        self.pattern_raw = self.pattern
+        self._restore_after_run = False
         self.show_pattern(self.pattern_name)
         self.start_preview_pump()
+
+    def _precomp_state(self) -> dict:
+        return {
+            "overscan": self.overscan,
+            "manual": self.manual_calib,
+            "black": self.black_level,
+            "white": self.white_level,
+            "contrast": self.contrast,
+            "lift": self.lift,
+            "gamma": self.gamma,
+            "gain": self.gain,
+            # Border stays off the overlay. ALIGN may draw it on the CRT only
+            # when overscan is being dialled; keep the camera view comparable
+            # to the unmodified overlay, so the border is not baked in.
+            "border": False,
+        }
 
     def _open_display(self):
         d = self.cfg["display"]
@@ -208,16 +226,40 @@ class UiSession:
     # ---- CRT + camera --------------------------------------------------
     def show_pattern(self, name: str) -> np.ndarray:
         self.pattern_name = name
-        if name not in ("charuco", "white", "black", "stepwedge"):
-            self.align_pattern = name
+        self.align_pattern = name
         raw = render_pattern(name, self.layout.width, self.layout.height, self.layout)
         self.pattern_raw = raw
-        # Overlay reference is the frame actually shown on Composite-1.
-        self.pattern = apply_overscan(raw, self.overscan, border=self.align_border)
+        # Overlay is the unmodified ideal target. Pre-compensation happens in
+        # the display wrapper on the way to Composite-1.
+        self.pattern = raw
         self._pattern_preview = None
         self._pattern_preview_key = None
         self.display.show(raw)
         return self.pattern
+
+    def refresh_crt(self) -> None:
+        """Re-send the current ideal pattern through the live pre-compensation."""
+        raw = getattr(self, "pattern_raw", None)
+        if raw is None:
+            self.show_pattern(self.pattern_name or "grid")
+            return
+        self.display.show(raw)
+
+    def pump_crt(self) -> None:
+        host = self.crt_host
+        if host is not None and hasattr(host, "pump_crt"):
+            host.pump_crt()
+
+    def poll_run(self) -> None:
+        """Present queued CRT frames and restore the live pattern after a run."""
+        self.pump_crt()
+        thread = self._run_thread
+        if self._restore_after_run and (thread is None or not thread.is_alive()):
+            self._restore_after_run = False
+            try:
+                self.show_pattern(self.pattern_name or "grid")
+            except Exception:
+                log.exception("failed to restore CRT pattern after run")
 
     def _decode_preview(self, image: np.ndarray) -> np.ndarray:
         method = getattr(self, "camera_settings", None)
@@ -283,20 +325,14 @@ class UiSession:
 
     def pattern_preview(self) -> np.ndarray:
         """Cached CRT pattern resampled to the preview pane size."""
-        ov = self.overscan
-        key = (self.pattern_name, ov.left, ov.right, ov.top, ov.bottom, ov.rotation_deg,
-               self.align_border, self.preview_w, self.preview_h, id(self.pattern))
+        key = (self.pattern_name, self.preview_w, self.preview_h, id(self.pattern))
         if self._pattern_preview is None or self._pattern_preview_key != key:
             self._pattern_preview = downscale(self.pattern, self.preview_w, self.preview_h)
             self._pattern_preview_key = key
         return self._pattern_preview
 
     def compensation_preview(self, preview: np.ndarray) -> np.ndarray:
-        """Apply live CURVE / CORNERS to the preview. Identity until Joshua tunes them."""
-        if preview is None:
-            return preview
-        if self.manual_calib.active():
-            return apply_manual_calib(preview, self.manual_calib)
+        """Camera preview stays the unmodified optical view of the CRT."""
         return preview
 
     def grab_full(self) -> np.ndarray:
@@ -342,12 +378,12 @@ class UiSession:
 
     def nudge_overscan(self, edge: str, delta: int) -> Overscan:
         self.overscan = self.overscan.nudge(edge, delta, self.layout.width, self.layout.height)
-        self.show_pattern(self.pattern_name)
+        self.refresh_crt()
         return self.overscan
 
     def reset_overscan(self) -> Overscan:
         self.overscan = self.overscan.reset_unlocked()
-        self.show_pattern(self.pattern_name)
+        self.refresh_crt()
         return self.overscan
 
     def toggle_lock(self, name: str) -> Overscan:
@@ -365,12 +401,12 @@ class UiSession:
     def nudge_rotation(self, direction: int) -> Overscan:
         self.overscan = self.overscan.nudge_rotation(direction * self.rotation_step(),
                                                      self.layout.width, self.layout.height)
-        self.show_pattern(self.pattern_name)
+        self.refresh_crt()
         return self.overscan
 
     def reset_rotation(self) -> Overscan:
         self.overscan.rotation_deg = 0.0
-        self.show_pattern(self.pattern_name)
+        self.refresh_crt()
         return self.overscan
 
     def camera_path(self) -> Path:
@@ -462,6 +498,28 @@ class UiSession:
         self.black_level = 0.0
         self.white_level = 1.0
         self.contrast = 1.0
+        self.refresh_crt()
+
+    def reset_tone_param(self, name: str) -> None:
+        """Reset one TONE control to its default and refresh Composite-1."""
+        defaults = {
+            "black": ("black_level", 0.0),
+            "white": ("white_level", 1.0),
+            "gamma": ("gamma", 1.0),
+            "contrast": ("contrast", 1.0),
+            "lift": ("lift", 0.0),
+            "gain": ("gain", 1.0),
+        }
+        if name in defaults:
+            attr, value = defaults[name]
+            setattr(self, attr, value)
+        elif name == "exp":
+            self.apply_exposure_fields(int(self.cfg["timing"].get("exposure_fields", 4)))
+        elif name == "iso":
+            self.apply_gain(1.0)
+        else:
+            raise ValueError(f"unknown tone parameter {name!r}")
+        self.refresh_crt()
 
     def tone_preview(self, preview: np.ndarray) -> np.ndarray:
         x = np.asarray(preview, dtype=np.float32)
@@ -661,6 +719,7 @@ class UiSession:
                             self.camera.enter_preview()
                         except Exception:
                             pass
+                    self._restore_after_run = True
                     self.start_preview_pump()
 
             self._run_thread = threading.Thread(target=worker, name="crtpass-run", daemon=True)
@@ -681,7 +740,12 @@ class UiSession:
         if control:
             control.stop()
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=1.5)
+            # Keep presenting queued Composite-1 frames while the worker winds down.
+            deadline = time.monotonic() + 1.5
+            while thread.is_alive() and time.monotonic() < deadline:
+                self.pump_crt()
+                thread.join(timeout=0.02)
+        self.poll_run()
 
     def close(self) -> None:
         self.stop_preview_pump()

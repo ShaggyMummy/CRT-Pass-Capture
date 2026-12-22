@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 
 import numpy as np
 
@@ -105,6 +106,73 @@ class CrtWindowDisplay(Display):
             pass
 
 
+class CrtFramePump:
+    """Marshal Composite-1 presents onto the SDL / Wayland owner thread.
+
+    Background workers call ``submit``. The main UI loop calls ``pump``, which
+    performs the actual texture upload and ``present``, then wakes the waiter.
+    """
+
+    def __init__(self, present, timeout_s: float = 8.0):
+        self._present = present
+        self.timeout_s = float(timeout_s)
+        self._owner = threading.get_ident()
+        self._lock = threading.Lock()
+        self._pending: np.ndarray | None = None
+        self._seq = 0
+        self._done = 0
+        self._ack = threading.Event()
+        self._ack.set()
+        self.present_threads: list[int] = []
+
+    def submit(self, frame: np.ndarray) -> None:
+        if threading.get_ident() == self._owner:
+            self._present_now(frame)
+            return
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
+            self._pending = np.asarray(frame, dtype=np.float32).copy()
+            self._ack.clear()
+        deadline_ok = False
+        # Wait until pump() has presented this sequence (or a later one).
+        waited = 0.0
+        step = 0.01
+        while waited <= self.timeout_s:
+            if self._done >= seq:
+                deadline_ok = True
+                break
+            self._ack.wait(step)
+            waited += step
+        if not deadline_ok and self._done < seq:
+            raise TimeoutError("Composite-1 present timed out waiting for the UI thread")
+
+    def pump(self) -> bool:
+        """Present one pending CRT frame. Must run on the owner thread."""
+        with self._lock:
+            frame = self._pending
+            seq = self._seq
+            self._pending = None
+        if frame is None:
+            return False
+        self._present_now(frame)
+        with self._lock:
+            self._done = max(self._done, seq)
+            self._ack.set()
+        return True
+
+    def wake(self) -> None:
+        """Unblock a waiter without presenting, used during shutdown."""
+        with self._lock:
+            self._done = self._seq
+            self._pending = None
+            self._ack.set()
+
+    def _present_now(self, frame: np.ndarray) -> None:
+        self.present_threads.append(threading.get_ident())
+        self._present(frame)
+
+
 class DualWindowHost:
     """Two SDL2 windows: CRT patterns on Composite-1, touch UI on DSI-1."""
 
@@ -135,8 +203,17 @@ class DualWindowHost:
             _request_fullscreen(self.ui)
         self.crt_renderer = Renderer(self.crt)
         self.ui_renderer = Renderer(self.ui)
+        self._crt_pump = CrtFramePump(self._present_crt_now)
 
     def present_crt(self, frame: np.ndarray) -> None:
+        """Queue or present a CRT frame. Safe to call from a worker thread."""
+        self._crt_pump.submit(frame)
+
+    def pump_crt(self) -> bool:
+        """Present any frame a worker submitted. Call from the UI thread."""
+        return self._crt_pump.pump()
+
+    def _present_crt_now(self, frame: np.ndarray) -> None:
         from pygame._sdl2.video import Texture
         surf = _frame_surface(self._pg, frame)
         if surf.get_size() != self.crt_size:
@@ -155,6 +232,10 @@ class DualWindowHost:
         self.ui_renderer.present()
 
     def close(self) -> None:
+        try:
+            self._crt_pump.wake()
+        except Exception:
+            pass
         for win in (self.crt, self.ui):
             try:
                 win.destroy()

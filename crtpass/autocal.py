@@ -98,11 +98,23 @@ def _fit_curve(rectified: np.ndarray, reference: np.ndarray, manual: ManualCalib
     return best
 
 
+def _capture_rectified(session, H, frames, cancel):
+    """Average unmodified camera frames and map them into display space."""
+    cap = average_frames(session.grab_full, frames, cancel=cancel)
+    return cap, rectify(cap, H, session.layout)
+
+
 def run_closed_loop(session, *, frames: int = 3, cancel: CancelFn | None = None,
                     progress: Callable[[dict], None] | None = None) -> dict:
-    """Run geometry, flat-field, tone and verification. Returns UI metrics."""
+    """Closed-loop CRT pre-compensation.
+
+    Patterns are sent to Composite-1 through the current CORNERS / CURVE / TONE
+    pre-compensation. The camera frames and the reference pattern stay
+    unmodified. Residual error updates the pre-compensation, then the pattern
+    is shown again and recaptured until the raw camera view converges.
+    """
     layout = session.layout
-    restore = session.align_pattern or session.pattern_name or "grid"
+    restore = session.pattern_name or "grid"
     metrics = {"status": "running", "stage": "geometry", "method": "closed-loop"}
 
     def note(**kwargs):
@@ -112,32 +124,43 @@ def run_closed_loop(session, *, frames: int = 3, cancel: CancelFn | None = None,
 
     try:
         note(stage="geometry", status="running")
-        session.show_pattern("grid")
-        before_cap = average_frames(session.grab_full, frames, cancel=cancel)
-        before_err = 99.0
         session.show_pattern("charuco")
         charuco = average_frames(session.grab_full, frames, cancel=cancel)
         H, geo = geometry_from_charuco(charuco, layout)
         if H is None:
             note(status="fail", ok=False, reasons=["could not find ChArUco or fiducials"])
             return metrics
-        session.show_pattern("grid")
-        grid_cap = average_frames(session.grab_full, frames, cancel=cancel)
-        rect = rectify(grid_cap, H, layout)
+
         reference = render_pattern("grid", layout.width, layout.height, layout)
+        session.show_pattern("grid")
+        _cap, rect = _capture_rectified(session, H, frames, cancel)
         before_err = corner_error_px(rect, layout)
         before_match = match_score(rect, reference)
-        manual = ManualCalib()
-        manual.corners = _corner_offsets(rect, layout)
-        manual = _fit_curve(rect, reference, manual)
-        # one refinement pass after applying the solved controls
-        refined = apply_manual_calib(rect, manual)
-        manual.corners = {
-            name: [manual.corners[name][0] + _corner_offsets(refined, layout)[name][0] * 0.5,
-                   manual.corners[name][1] + _corner_offsets(refined, layout)[name][1] * 0.5]
-            for name in manual.corners
-        }
-        session.manual_calib = manual
+
+        manual = ManualCalib.from_dict(session.manual_calib.as_dict())
+        # Iterate: measure residual on the unmodified camera view, update the
+        # pre-compensation, re-display, and recapture.
+        for _iteration in range(3):
+            _check(cancel)
+            offsets = _corner_offsets(rect, layout)
+            for name, (dx, dy) in offsets.items():
+                cx, cy = manual.corners.get(name, [0.0, 0.0])
+                manual.corners[name] = [float(np.clip(cx + dx * 0.65, -80, 80)),
+                                        float(np.clip(cy + dy * 0.65, -80, 80))]
+            manual = _fit_curve(rect, reference, manual)
+            previous = ManualCalib.from_dict(session.manual_calib.as_dict())
+            prev_match = match_score(rect, reference)
+            session.manual_calib = manual
+            session.show_pattern("grid")
+            _cap, rect = _capture_rectified(session, H, frames, cancel)
+            if match_score(rect, reference) + 0.01 < prev_match:
+                session.manual_calib = previous
+                manual = previous
+                session.show_pattern("grid")
+                _cap, rect = _capture_rectified(session, H, frames, cancel)
+                break
+            if corner_error_px(rect, layout) < 2.0 and match_score(rect, reference) > 0.85:
+                break
         session.save_manual_calib()
 
         note(stage="flat-field")
@@ -145,9 +168,10 @@ def run_closed_loop(session, *, frames: int = 3, cancel: CancelFn | None = None,
         white_cap = average_frames(session.grab_full, frames, cancel=cancel)
         session.show_pattern("black")
         black_cap = average_frames(session.grab_full, frames, cancel=cancel)
-        white = apply_manual_calib(rectify(white_cap, H, layout), manual)
-        black = apply_manual_calib(rectify(black_cap, H, layout), manual)
-        # clamp flat-field gain by lifting near-zero spans before Calibration.correct
+        # Flat-field maps are measured on the unmodified camera view, rectified
+        # into display space. Geometry pre-compensation is already on the CRT.
+        white = rectify(white_cap, H, layout)
+        black = rectify(black_cap, H, layout)
         span = np.maximum(white - black, 1.0 / 3.5)
         white = black + span
         calib = Calibration(H, black, white, float(session.cfg["calibration"].get("crt_gamma", 2.2)),
@@ -157,15 +181,26 @@ def run_closed_loop(session, *, frames: int = 3, cancel: CancelFn | None = None,
                             metrics=dict(geo))
 
         note(stage="tone")
-        session.show_pattern("stepwedge")
-        wedge_cap = average_frames(session.grab_full, frames, cancel=cancel)
-        wedge = apply_manual_calib(calib.correct(rectify(wedge_cap, H, layout)), manual)
+        targets = measured = None
+        for _iteration in range(3):
+            _check(cancel)
+            session.show_pattern("stepwedge")
+            wedge_cap = average_frames(session.grab_full, frames, cancel=cancel)
+            wedge = rectify(wedge_cap, H, layout)
+            targets, measured = measure_step_wedge(wedge, layout)
+            gamma, _rms = fit_gamma(targets, measured)
+            # Pre-adjust the outgoing signal so the next camera capture moves
+            # toward the ideal wedge. Camera frames themselves stay unmodified.
+            session.gamma = float(np.clip(1.0 / max(gamma, 0.2), 0.4, 3.0))
+            # Output tone maps (x - black) / (white - black). A high captured
+            # black needs a higher outgoing black point; a low captured white
+            # needs a lower outgoing white point so the CRT is driven harder.
+            session.black_level = float(np.clip(float(measured[0]), 0.0, 0.4))
+            session.white_level = float(np.clip(float(measured[-1]), 0.6, 1.0))
+            err = float(np.mean(np.abs(np.asarray(measured) - np.asarray(targets))))
+            if err < 0.06:
+                break
         tone = calibrate_tone(wedge, layout)
-        targets, measured = measure_step_wedge(wedge, layout)
-        gamma, _rms = fit_gamma(targets, measured)
-        session.gamma = float(np.clip(gamma, 0.4, 3.0))
-        session.black_level = float(np.clip(measured[0], 0.0, 0.4))
-        session.white_level = float(np.clip(measured[-1], 0.6, 1.0))
         session.save_tone()
         calib.tone_lut = tone.lut
         calib.crt_gamma = float(tone.gamma)
@@ -176,9 +211,9 @@ def run_closed_loop(session, *, frames: int = 3, cancel: CancelFn | None = None,
         note(stage="verify")
         session.show_pattern("grid")
         verify_cap = average_frames(session.grab_full, frames, cancel=cancel)
-        # Score geometry on the rectified + manual-warped frame. Flat-field and
-        # tone change absolute levels, so they are reported separately.
-        verify = apply_manual_calib(rectify(verify_cap, H, layout), manual)
+        # Compare the unmodified camera view, rectified only for camera pose,
+        # against the unmodified reference pattern.
+        verify = rectify(verify_cap, H, layout)
         after_err = corner_error_px(verify, layout)
         after_match = match_score(verify, reference)
         tone_err = float(np.mean(np.abs(np.asarray(measured) - np.asarray(targets))))
@@ -212,5 +247,4 @@ def run_closed_loop(session, *, frames: int = 3, cancel: CancelFn | None = None,
         session.calib_metrics = metrics
         return metrics
     finally:
-        session.align_pattern = restore
-        session.restore_align_pattern()
+        session.show_pattern(restore)

@@ -1,6 +1,7 @@
 """Manual CRT curve and 4-corner pin adjustments.
 
-Applied to the live preview and RUN capture. Persisted to
+Applied as pre-compensation on the frame sent to Composite-1. The camera
+preview and the touchscreen overlay stay unmodified. Persisted to
 ``work/manual_calib.json``. Corner offsets are in display pixels.
 """
 from __future__ import annotations

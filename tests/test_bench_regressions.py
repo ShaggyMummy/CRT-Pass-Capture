@@ -105,27 +105,36 @@ def test_simulator_resolution_switch_including_640(app):
 
 def test_calib_keeps_and_restores_align_pattern(app):
     app.set_mode("ALIGN")
-    app.session.show_pattern("siemens")
+    app.session.show_pattern("charuco")
     app.set_mode("CALIB")
-    assert app.session.pattern_name == "siemens"
+    assert app.session.pattern_name == "charuco"
+    app.set_mode("ALIGN")
+    app.set_mode("CALIB")
+    assert app.session.pattern_name == "charuco"
     metrics = app.session.run_geometry_calibration()
     assert metrics["status"] in ("pass", "fail")
-    assert app.session.pattern_name == "siemens"
+    assert app.session.pattern_name == "charuco"
 
 
 def test_curve_and_corners_change_preview_with_auto_comp_off(app):
     app.session.grab_preview()
     raw = app.session.last_preview.copy()
+    overlay = app.session.pattern.copy()
     base = app.session.compensation_preview(raw)
     assert np.allclose(base, raw)
+    shown = app.session.display.last_shown.copy()
     app.session.manual_calib.nudge_curve("k1", 0.25)
+    app.session.refresh_crt()
     curved = app.session.compensation_preview(raw)
-    assert curved.shape == raw.shape
-    assert float(np.mean(np.abs(curved - raw))) > 1e-4
+    assert np.allclose(curved, raw)
+    assert np.allclose(app.session.pattern, overlay)
+    assert float(np.mean(np.abs(app.session.display.last_shown - shown))) > 1e-4
     app.session.manual_calib.reset_curve()
     app.session.manual_calib.nudge_corner("TL", "x", 12)
+    app.session.refresh_crt()
     pinned = app.session.compensation_preview(raw)
-    assert float(np.mean(np.abs(pinned - raw))) > 1e-4
+    assert np.allclose(pinned, raw)
+    assert float(np.mean(np.abs(app.session.display.last_shown - shown))) > 1e-4
 
 
 def test_exit_button_stops_the_app(app):

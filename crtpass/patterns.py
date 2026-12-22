@@ -13,7 +13,7 @@ from .aspect import needs_dar_correction, square_pixel_size, to_framebuffer
 from .layout import Layout
 
 # Names shown on the Align tab, in cycle order.
-ALIGN_PATTERNS = ("grid", "siemens", "focusbars", "corners", "charuco")
+ALIGN_PATTERNS = ("grid", "siemens", "ramp", "focusbars", "corners", "charuco")
 CALIB_GEOMETRY_PATTERNS = ("charuco", "grid", "corners")
 TONE_PATTERNS = ("ramp", "stepwedge", "white", "black")
 
@@ -90,32 +90,61 @@ def _siemens_star_raw(width: int, height: int, spokes: int = 36) -> np.ndarray:
 
 def focus_bars(width: int, height: int, layout: Layout | None = None,
                fiducials: bool = True) -> np.ndarray:
-    """Resolution focus bars: groups of 1, 2, 3, 4 and 6 pixel vertical bars."""
+    """Full-width vertical focus bars with horizontal registration bands.
+
+    Vertical bars run edge to edge across the active frame. The top and bottom
+    bands carry several full-width horizontal reference lines so overscan and
+    rotation can be judged against the bezel.
+    """
     frame = _blank(width, height, 0.0)
+    top_h = max(28, height // 6)
+    bot_h = max(28, height // 6)
+    # top registration band: single lines, then 2- and 4-pixel bars
+    _draw_h_band(frame, 0, top_h)
+    # bottom registration band, mirrored periods
+    _draw_h_band(frame, height - bot_h, height)
+    y0 = top_h
+    y1 = height - bot_h
     groups = (1, 2, 3, 4, 6, 8)
-    x = 8
-    band_h = max(24, height // 3)
-    y0 = (height - band_h) // 2
-    for period in groups:
-        block_w = period * 16
-        if x + block_w >= width - 8:
+    # spend the whole width on the bar groups, edge to edge
+    weights = [period * 18 for period in groups]
+    total = sum(weights)
+    x = 0
+    for i, period in enumerate(groups):
+        block_w = width - x if i == len(groups) - 1 else max(period * 2, int(round(width * weights[i] / total)))
+        block_w = min(block_w, width - x)
+        if block_w <= 0:
             break
         xs = np.arange(block_w)
         bars = ((xs // period) % 2).astype(np.float32)
-        frame[y0:y0 + band_h, x:x + block_w] = bars
-        x += block_w + 10
-    # horizontal bars underneath for astigmatism
-    y1 = min(height - 8, y0 + band_h + 12)
-    hband = min(36, height - y1 - 4)
-    if hband > 4:
-        for i, period in enumerate((1, 2, 4)):
-            yy0 = y1 + i * (hband // 3)
-            yy1 = min(height - 2, yy0 + hband // 3 - 2)
-            rows = np.arange(yy1 - yy0)
-            frame[yy0:yy1, 8:width - 8] = ((rows // period) % 2).astype(np.float32)[:, None]
+        frame[y0:y1, x:x + block_w] = bars
+        x += block_w
     if fiducials:
         _as_layout(width, height, layout).draw_fiducials(frame)
     return frame
+
+
+def _draw_h_band(frame: np.ndarray, y0: int, y1: int) -> None:
+    """Fill ``[y0, y1)`` with full-width horizontal registration lines."""
+    height = y1 - y0
+    if height <= 2:
+        return
+    # outer reference line, then repeating 1 / 2 / 4 pixel bars
+    frame[y0, :] = 1.0
+    frame[y1 - 1, :] = 1.0
+    periods = (1, 2, 4, 1, 2)
+    usable = max(1, height - 4)
+    slot = max(2, usable // len(periods))
+    y = y0 + 2
+    for period in periods:
+        yy1 = min(y1 - 2, y + slot)
+        if yy1 <= y:
+            break
+        rows = np.arange(yy1 - y)
+        frame[y:yy1, :] = ((rows // period) % 2).astype(np.float32)[:, None]
+        y = yy1 + 1
+        if y >= y1 - 2:
+            break
 
 
 def corner_borders(width: int, height: int, layout: Layout | None = None,
@@ -258,7 +287,7 @@ def render_pattern(name: str, width: int, height: int, layout: Layout | None = N
         return corner_borders(width, height, layout=layout)
     if key == "charuco":
         return charuco_board(width, height, layout=layout)
-    if key == "ramp":
+    if key in ("ramp", "grad"):
         return grayscale_ramp(width, height, layout=layout)
     if key in ("stepwedge", "wedge", "steps"):
         return step_wedge(width, height, layout=layout)

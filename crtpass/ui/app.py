@@ -115,10 +115,12 @@ class TouchApp:
         ]
         # ALIGN — pattern / DIFF hit targets stay stable
         self.align = WidgetGroup()
-        names = [("GRID", "pat:grid"), ("STAR", "pat:siemens"), ("BARS", "pat:focusbars"),
-                 ("CORNER", "pat:corners"), ("CHARUCO", "pat:charuco")]
+        names = [("GRID", "pat:grid"), ("STAR", "pat:siemens"), ("GRAD", "pat:ramp"),
+                 ("BARS", "pat:focusbars"), ("CORNER", "pat:corners"), ("CHARUCO", "pat:charuco")]
         for i, (lab, act) in enumerate(names):
-            self.align.buttons.append(Button(pygame.Rect(528, 104 + i * 42, 256, 38), lab, act,
+            # Six patterns must fit above DIFF / LOUPE. STAR stays under the
+            # historical touch point used by the headless UI test.
+            self.align.buttons.append(Button(pygame.Rect(528, 100 + i * 36, 256, 34), lab, act,
                                              active=s.pattern_name == act.split(":")[1]))
         self.align.buttons += [
             Button(pygame.Rect(528, 320, 124, 46), "DIFF", "toggle:diff", active=self.invert_diff),
@@ -200,25 +202,22 @@ class TouchApp:
                 f"{fields} FIELD  {fields}/59.94s", f"exp:{fields}",
                 active=s.exposure_fields == fields))
         tone_rows = [
-            (268, "BLK-", "tn:black:-0.02", "BLK+", "tn:black:0.02"),
-            (308, "WHT-", "tn:white:-0.02", "WHT+", "tn:white:0.02"),
-            (348, "GAM-", "tn:gamma:-0.05", "GAM+", "tn:gamma:0.05"),
-            (388, "CON-", "tn:contrast:-0.05", "CON+", "tn:contrast:0.05"),
+            (268, "black", f"BLK {s.black_level:.2f}", "tn:black:-0.02", "tn:black:0.02", 8),
+            (308, "white", f"WHT {s.white_level:.2f}", "tn:white:-0.02", "tn:white:0.02", 8),
+            (348, "gamma", f"GAM {s.gamma:.2f}", "tn:gamma:-0.05", "tn:gamma:0.05", 8),
+            (388, "contrast", f"CON {s.contrast:.2f}", "tn:contrast:-0.05", "tn:contrast:0.05", 8),
+            (268, "lift", f"LFT {s.lift:+.2f}", "tn:lift:-0.02", "tn:lift:0.02", 250),
+            (308, "gain", f"GN {s.gain:.2f}", "tn:gain:-0.05", "tn:gain:0.05", 250),
+            (348, "exp", f"EXP {s.exposure_fields}", "tn:exp:-1", "tn:exp:1", 250),
+            (388, "iso", f"ISO {s.analogue_gain:.1f}", "tn:iso:-0.1", "tn:iso:0.1", 250),
         ]
-        for y, a, aa, b, ba in tone_rows:
+        for y, key, label, minus, plus, x in tone_rows:
             self.tone.buttons += [
-                Button(pygame.Rect(12, y, 64, 36), a, aa),
-                Button(pygame.Rect(168, y, 64, 36), b, ba),
+                Button(pygame.Rect(x, y, 52, 36), "-", minus),
+                Button(pygame.Rect(x + 54, y, 108, 36), label, f"tnreset:{key}"),
+                Button(pygame.Rect(x + 164, y, 52, 36), "+", plus),
             ]
         self.tone.buttons += [
-            Button(pygame.Rect(248, 268, 64, 36), "LFT-", "tn:lift:-0.02"),
-            Button(pygame.Rect(400, 268, 64, 36), "LFT+", "tn:lift:0.02"),
-            Button(pygame.Rect(248, 308, 64, 36), "GN-", "tn:gain:-0.05"),
-            Button(pygame.Rect(400, 308, 64, 36), "GN+", "tn:gain:0.05"),
-            Button(pygame.Rect(248, 348, 64, 36), "EXP-", "tn:exp:-1"),
-            Button(pygame.Rect(400, 348, 64, 36), "EXP+", "tn:exp:1"),
-            Button(pygame.Rect(248, 388, 64, 36), "ISO-", "tn:iso:-0.1"),
-            Button(pygame.Rect(400, 388, 64, 36), "ISO+", "tn:iso:0.1"),
             Button(pygame.Rect(528, 232, 256, 40), "RUN TONE CAL", "calib:tone"),
             Button(pygame.Rect(528, 280, 124, 40), "RESET", "tn:reset"),
             Button(pygame.Rect(660, 280, 124, 40), "SAVE", "tn:save"),
@@ -290,8 +289,10 @@ class TouchApp:
         elif mode == "TONE":
             self.session.show_pattern("stepwedge")
         elif mode == "CALIB":
-            # Keep the ALIGN pattern on Composite-1 until a calibration pass runs.
-            self.session.restore_align_pattern()
+            # Never change the active pattern on tab switch, including CHARUCO.
+            # Auto-Calibrate is the only path that swaps patterns, and it restores
+            # the exact prior pattern when it finishes or is cancelled.
+            pass
         elif mode == "CAMERA":
             self.session.show_pattern(self.session.pattern_name or "grid")
         elif mode == "CLIPS":
@@ -394,9 +395,15 @@ class TouchApp:
                 self._status = f"curve saved {path.name}"
             else:
                 s.manual_calib.nudge_curve(parts[1], float(parts[2]))
+            if parts[1] != "save":
+                s.refresh_crt()
             self._ensure_widgets()
         elif action.startswith("cn"):
             self._do_corners(action)
+        elif action.startswith("tnreset:"):
+            s.reset_tone_param(action.split(":", 1)[1])
+            self._status = f"reset {action.split(':', 1)[1]}"
+            self._ensure_widgets()
         elif action.startswith("tn:"):
             self._do_tone(action)
         elif action.startswith("clip:"):
@@ -452,6 +459,8 @@ class TouchApp:
         elif action.startswith("cnxy:"):
             _, axis, delta = action.split(":")
             s.manual_calib.nudge_corner(self.corner, axis, float(delta))
+        if action == "cn:reset" or action.startswith("cnxy:"):
+            s.refresh_crt()
         self._ensure_widgets()
 
     def _do_tone(self, action: str) -> None:
@@ -484,6 +493,8 @@ class TouchApp:
                 s.gain = float(np.clip(s.gain + delta, 0.4, 2.0))
             elif key == "iso":
                 s.apply_gain(float(np.clip(s.analogue_gain + delta, 1.0, 8.0)))
+        if key != "save":
+            s.refresh_crt()
         self._ensure_widgets()
 
     def _do_clips(self, action: str) -> None:
@@ -554,7 +565,6 @@ class TouchApp:
     def _draw_align(self, surf: pygame.Surface) -> None:
         s = self.session
         preview = s.last_preview if s.last_preview is not None else s.last_full
-        preview = s.compensation_preview(preview)
         overlay = preview_overlay(preview, s.pattern_preview(), s.preview_w, s.preview_h,
                                   opacity=self.opacity, invert_diff=self.invert_diff)
         dest = pygame.Rect(12, 56, 504, 248)
@@ -578,7 +588,7 @@ class TouchApp:
     def _draw_calib(self, surf: pygame.Surface) -> None:
         s = self.session
         dest = pygame.Rect(16, 60, 480, 280)
-        preview = s.compensation_preview(s.last_preview)
+        preview = s.last_preview
         overlay = preview_overlay(preview, s.pattern_preview(), s.preview_w, s.preview_h, opacity=0.35)
         _blit_crt(surf, overlay, dest)
         pygame.draw.rect(surf, T.LINE, dest, 1)
@@ -618,11 +628,12 @@ class TouchApp:
 
     def _draw_tone(self, surf: pygame.Surface) -> None:
         s = self.session
-        tweaked = s.tone_preview(s.last_preview)
+        # Camera view stays unmodified; tone controls pre-adjust Composite-1.
+        raw = s.last_preview
         dest = pygame.Rect(12, 56, 500, 120)
-        _blit_crt(surf, _gray_rgb(tweaked), dest)
+        _blit_crt(surf, _gray_rgb(raw), dest)
         pygame.draw.rect(surf, T.LINE, dest, 1)
-        scoped = scope_roi(tweaked)
+        scoped = scope_roi(raw)
         clip = clipping_stats(scoped)
         hist_rgb = render_histogram_rgb(luma_histogram(scoped, bins=64), 500, 32, clip)
         wfm_rgb = render_waveform_rgb(waveform(scoped, width=250, height=32), 500, 32)
@@ -757,6 +768,7 @@ def run_ui(cfg: dict, *, sim: bool = False, display: str = "auto", headless: boo
         while app.running:
             for event in pygame.event.get():
                 app.handle_event(event)
+            session.poll_run()
             app.tick_preview()
             surf = app.draw()
             if host is not None:

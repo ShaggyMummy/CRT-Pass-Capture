@@ -43,6 +43,8 @@ def test_manual_curve_changes_preview_without_a_comp_toggle(app):
     app.session.grab_preview()
     raw = app.session.last_preview.copy()
     assert np.allclose(app.session.compensation_preview(raw), raw)
+    before = app.session.display.last_shown.copy()
     app.session.manual_calib.nudge_curve("k1", 0.2)
-    changed = app.session.compensation_preview(raw)
-    assert float(np.mean(np.abs(changed - raw))) > 1e-4
+    app.session.refresh_crt()
+    assert np.allclose(app.session.compensation_preview(raw), raw)
+    assert float(np.mean(np.abs(app.session.display.last_shown - before))) > 1e-4
