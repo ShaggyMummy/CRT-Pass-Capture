@@ -85,7 +85,7 @@ def test_tab_touch_switches_modes(app):
 
 
 def test_align_pattern_and_diff_toggle(app):
-    # AUTO COMP sits at the top of the right column; STAR is the second pattern button
+    # STAR is the second pattern button in the right column
     app.set_mode("ALIGN")
     app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(650, 160)))
     assert app.session.pattern_name == "siemens"
@@ -112,7 +112,6 @@ def test_geometry_and_tone_calibration_from_session(app):
 def test_run_monitor_start_pause_stop_with_short_clip(app, tmp_path):
     clip = make_test_clip(tmp_path / "clip.mkv", 24, seconds=0.25, audio=False)
     app.session.input_path = str(clip)
-    app.session.set_auto_comp(True)
     app.session.start_run()
     assert app.session._run_thread is not None
     app.session.pause_run()

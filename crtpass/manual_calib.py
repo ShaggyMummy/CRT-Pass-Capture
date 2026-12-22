@@ -1,6 +1,6 @@
 """Manual CRT curve and 4-corner pin adjustments.
 
-Applied on top of the solved homography when AUTO COMP is ON. Persisted to
+Applied to the live preview and RUN capture. Persisted to
 ``work/manual_calib.json``. Corner offsets are in display pixels.
 """
 from __future__ import annotations

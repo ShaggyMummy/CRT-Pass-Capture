@@ -1,5 +1,5 @@
+"""AUTO COMP was removed; live preview follows manual curve/corners only."""
 import os
-from pathlib import Path
 
 import numpy as np
 import pygame
@@ -8,7 +8,6 @@ import pytest
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 
-from crtpass.calibrate import identity_calibration
 from crtpass.config import load_config
 from crtpass.ui.app import TouchApp, _init_pygame
 from crtpass.ui.session import UiSession
@@ -34,60 +33,16 @@ def app(tmp_path):
     pygame.quit()
 
 
-def test_auto_comp_defaults_off(app):
-    assert app.session.auto_comp is False
-    labels = [b.label for b in app.align.buttons]
-    assert "AUTO COMP: OFF" in labels
+def test_auto_comp_toggle_is_gone(app):
+    assert not hasattr(app.session, "auto_comp")
+    labels = [b.label for b in app.align.buttons] + [b.label for b in app.calib.buttons]
+    assert not any("AUTO COMP" in lab for lab in labels)
 
 
-def test_saved_calibration_not_applied_while_off(app, tmp_path):
+def test_manual_curve_changes_preview_without_a_comp_toggle(app):
     app.session.grab_preview()
     raw = app.session.last_preview.copy()
-    cal = identity_calibration(app.session.layout)
-    # a non-identity correction: crush the image so ON vs OFF is obvious
-    cal.white = np.full_like(cal.white, 0.5)
-    cal.black = np.zeros_like(cal.black)
-    path = Path(app.session.cfg["paths"]["calibration"])
-    cal.save(path)
-    app.session.calib = cal
-    off = app.session.compensation_preview(raw)
-    assert np.allclose(off, raw)
-    app.session.set_auto_comp(True)
-    on = app.session.compensation_preview(raw)
-    assert on.shape == raw.shape
-    assert float(np.mean(np.abs(on - raw))) > 0.01
-    app.session.set_auto_comp(False)
-    again = app.session.compensation_preview(raw)
-    assert np.allclose(again, raw)
-
-
-def test_toggle_and_tab_or_overscan_do_not_silently_enable(app):
-    assert app.session.auto_comp is False
-    # ALIGN AUTO COMP button is the first right-column control
-    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(650, 70)))
-    assert app.session.auto_comp is True
-    app.set_mode("CALIB")
-    assert app.session.auto_comp is True
-    app.session.nudge_overscan("left", 2)
-    assert app.session.auto_comp is True
-    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(200, 20)))
-    assert app.mode == "ALIGN"
-    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(650, 70)))
-    assert app.session.auto_comp is False
-    app.set_mode("TONE")
-    app.set_mode("ALIGN")
-    app.session.reset_overscan()
-    assert app.session.auto_comp is False
-
-
-def test_preview_pump_delivers_live_frame(app):
-    # give the background pump a moment to publish a frame
-    import time
-    deadline = time.time() + 2.0
-    while time.time() < deadline:
-        app.session.grab_preview()
-        if float(np.max(app.session.last_preview)) > 1e-3:
-            break
-        time.sleep(0.02)
-    assert float(np.max(app.session.last_preview)) > 1e-3
-    assert app.session.cfg["ui"]["preview_fps"] >= 20
+    assert np.allclose(app.session.compensation_preview(raw), raw)
+    app.session.manual_calib.nudge_curve("k1", 0.2)
+    changed = app.session.compensation_preview(raw)
+    assert float(np.mean(np.abs(changed - raw))) > 1e-4

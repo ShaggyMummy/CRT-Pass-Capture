@@ -32,6 +32,11 @@ class Overscan:
     top: int = 0
     bottom: int = 0
     rotation_deg: float = 0.0
+    lock_left: bool = False
+    lock_right: bool = False
+    lock_top: bool = False
+    lock_bottom: bool = False
+    lock_rotation: bool = False
 
     def as_dict(self) -> dict:
         return {
@@ -40,6 +45,11 @@ class Overscan:
             "top": int(self.top),
             "bottom": int(self.bottom),
             "rotation_deg": round(float(self.rotation_deg), 3),
+            "lock_left": bool(self.lock_left),
+            "lock_right": bool(self.lock_right),
+            "lock_top": bool(self.lock_top),
+            "lock_bottom": bool(self.lock_bottom),
+            "lock_rotation": bool(self.lock_rotation),
         }
 
     @classmethod
@@ -51,6 +61,11 @@ class Overscan:
             top=int(data.get("top", 0) or 0),
             bottom=int(data.get("bottom", 0) or 0),
             rotation_deg=float(data.get("rotation_deg", 0.0) or 0.0),
+            lock_left=bool(data.get("lock_left", False)),
+            lock_right=bool(data.get("lock_right", False)),
+            lock_top=bool(data.get("lock_top", False)),
+            lock_bottom=bool(data.get("lock_bottom", False)),
+            lock_rotation=bool(data.get("lock_rotation", False)),
         )
 
     def clamp(self, width: int, height: int) -> "Overscan":
@@ -65,20 +80,46 @@ class Overscan:
         if top + bottom >= height - 8:
             bottom = max(0, height - 8 - top)
         rot = float(np.clip(self.rotation_deg, -MAX_ROT_DEG, MAX_ROT_DEG))
-        return Overscan(left, right, top, bottom, rot)
+        return Overscan(left, right, top, bottom, rot,
+                        self.lock_left, self.lock_right, self.lock_top,
+                        self.lock_bottom, self.lock_rotation)
 
     def nudge(self, edge: str, delta: int, width: int, height: int) -> "Overscan":
         cur = self.clamp(width, height)
         vals = cur.as_dict()
         if edge not in ("left", "right", "top", "bottom"):
             raise ValueError(f"unknown overscan edge {edge!r}")
+        if getattr(cur, f"lock_{edge}"):
+            return cur
         vals[edge] = int(vals[edge]) + int(delta)
         return Overscan.from_dict(vals).clamp(width, height)
 
     def nudge_rotation(self, delta_deg: float, width: int, height: int) -> "Overscan":
         cur = self.clamp(width, height)
+        if cur.lock_rotation:
+            return cur
         cur.rotation_deg = float(cur.rotation_deg) + float(delta_deg)
         return cur.clamp(width, height)
+
+    def toggle_lock(self, name: str) -> "Overscan":
+        key = f"lock_{name}"
+        if not hasattr(self, key):
+            raise ValueError(f"unknown lock {name!r}")
+        setattr(self, key, not bool(getattr(self, key)))
+        return self
+
+    def reset_unlocked(self) -> "Overscan":
+        fresh = Overscan(
+            left=self.left if self.lock_left else 0,
+            right=self.right if self.lock_right else 0,
+            top=self.top if self.lock_top else 0,
+            bottom=self.bottom if self.lock_bottom else 0,
+            rotation_deg=self.rotation_deg if self.lock_rotation else 0.0,
+            lock_left=self.lock_left, lock_right=self.lock_right,
+            lock_top=self.lock_top, lock_bottom=self.lock_bottom,
+            lock_rotation=self.lock_rotation,
+        )
+        return fresh
 
     def safe_rect(self, width: int, height: int) -> tuple[int, int, int, int]:
         c = self.clamp(width, height)

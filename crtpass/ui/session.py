@@ -132,8 +132,9 @@ class UiSession:
         self.rot_fine = True
         self.clips = ClipPlayer()
         self.demo_t = 0.0
-        # Auto compensation stays OFF until Joshua finishes manual alignment.
-        self.auto_comp = False
+        self.preview_exact = False
+        self._calib_thread: threading.Thread | None = None
+        self._calib_cancel = threading.Event()
         self._preview_lock = threading.Lock()
         self._preview_stop = threading.Event()
         self._preview_thread: threading.Thread | None = None
@@ -169,6 +170,7 @@ class UiSession:
         self.control: JobControl | None = None
         self._run_thread: threading.Thread | None = None
         self._run_error: str | None = None
+        self.last_output: str | None = None
         self._run_lock = threading.Lock()
         self._camera_error: str | None = None
         self.align_pattern = self.pattern_name
@@ -228,15 +230,24 @@ class UiSession:
             with self._preview_lock:
                 preview = self.last_preview
             if preview is not None and float(np.max(preview)) > 1e-4:
+                if self.preview_exact and self.last_full is not None:
+                    return self.last_full
                 return preview
-        cap = self.camera.preview() if hasattr(self.camera, "preview") else self.camera.capture()
+        cap = self._grab_preview_frame()
         if cap is None or cap.image is None:
             return self.last_preview
         img = self._decode_preview(cap.image)
         with self._preview_lock:
             self.last_full = img
             self.last_preview = downscale(img, self.preview_w, self.preview_h)
-        return self.last_preview
+        return self.last_full if self.preview_exact else self.last_preview
+
+    def _grab_preview_frame(self):
+        if self.preview_exact and hasattr(self.camera, "preview_main"):
+            return self.camera.preview_main()
+        if hasattr(self.camera, "preview"):
+            return self.camera.preview()
+        return self.camera.capture()
 
     def start_preview_pump(self) -> None:
         if self._preview_thread is not None and self._preview_thread.is_alive():
@@ -249,7 +260,7 @@ class UiSession:
                     self._preview_stop.wait(0.05)
                     continue
                 try:
-                    cap = self.camera.preview() if hasattr(self.camera, "preview") else self.camera.capture()
+                    cap = self._grab_preview_frame()
                     if cap is None or cap.image is None:
                         continue
                     img = self._decode_preview(cap.image)
@@ -281,46 +292,12 @@ class UiSession:
         return self._pattern_preview
 
     def compensation_preview(self, preview: np.ndarray) -> np.ndarray:
-        """Apply saved auto calibration only when AUTO COMP is ON.
-
-        Manual CURVE / CORNERS always apply when non-zero, including while
-        AUTO COMP is OFF, so Joshua can straighten the live GRID overlay.
-        """
+        """Apply live CURVE / CORNERS to the preview. Identity until Joshua tunes them."""
         if preview is None:
             return preview
-        out = preview
-        if self.auto_comp and self.calib is not None:
-            try:
-                # Prefer the latest camera frame, but always scale calib H / K / maps
-                # from the recorded capture size to this frame's (w, h). Lores preview
-                # is typically 640×480 while stills / calib are 1640×1232.
-                full = self.last_full if self.last_full is not None else preview
-                if full is None:
-                    full = preview
-                rect, mask = self.calib.rectify_capture_masked(full, self.layout)
-                corr = self.calib.correct(rect, mask=mask)
-                out = downscale(corr, self.preview_w, self.preview_h)
-            except Exception as e:
-                log.debug("compensation preview failed: %s", e)
-                out = preview
         if self.manual_calib.active():
-            out = apply_manual_calib(out, self.manual_calib)
-        return out
-
-    def set_auto_comp(self, enabled: bool) -> bool:
-        self.auto_comp = bool(enabled)
-        if self.auto_comp and self.calib is None:
-            path = Path(self.cfg["paths"]["calibration"])
-            if path.exists():
-                self.calib = Calibration.load(path, bool(self.cfg["calibration"].get("apply_gamma", True)))
-        if self.calib is not None and self.calib.camera_size is None:
-            # Older npz files omitted camera_size; fall back to the configured
-            # still-capture size so lores preview frames still scale correctly.
-            cam = self.cfg.get("camera") or {}
-            w, h = cam.get("width"), cam.get("height")
-            if w and h:
-                self.calib.camera_size = (int(w), int(h))
-        return self.auto_comp
+            return apply_manual_calib(preview, self.manual_calib)
+        return preview
 
     def grab_full(self) -> np.ndarray:
         # pause live preview so a full-res still capture can run
@@ -369,8 +346,12 @@ class UiSession:
         return self.overscan
 
     def reset_overscan(self) -> Overscan:
-        self.overscan = Overscan()
+        self.overscan = self.overscan.reset_unlocked()
         self.show_pattern(self.pattern_name)
+        return self.overscan
+
+    def toggle_lock(self, name: str) -> Overscan:
+        self.overscan = self.overscan.toggle_lock(name)
         return self.overscan
 
     def save_overscan(self) -> Path:
@@ -509,7 +490,38 @@ class UiSession:
     def restore_align_pattern(self) -> None:
         self.show_pattern(self.align_pattern or "grid")
 
+    def start_autocal(self) -> None:
+        if self._calib_thread is not None and self._calib_thread.is_alive():
+            return
+        self._calib_cancel.clear()
+        self.calib_metrics = {"status": "running", "stage": "starting", "method": "closed-loop"}
+
+        def worker():
+            from ..autocal import run_closed_loop
+            self.stop_preview_pump()
+            try:
+                run_closed_loop(self, frames=3, cancel=self._calib_cancel.is_set,
+                                progress=lambda m: self.calib_metrics.update(m))
+            finally:
+                self.start_preview_pump()
+
+        self._calib_thread = threading.Thread(target=worker, name="crtpass-autocal", daemon=True)
+        self._calib_thread.start()
+
+    def cancel_autocal(self) -> None:
+        self._calib_cancel.set()
+
     def run_geometry_calibration(self) -> dict:
+        """Closed-loop calibrate, blocking until finished. Used by tests and screenshots."""
+        from ..autocal import run_closed_loop
+        self.stop_preview_pump()
+        try:
+            return run_closed_loop(self, frames=2, cancel=lambda: False,
+                                   progress=lambda m: self.calib_metrics.update(m))
+        finally:
+            self.start_preview_pump()
+
+    def _legacy_geometry_calibration(self) -> dict:
         """Flash ChArUco, fiducials, white and black; save the model."""
         restore = self.align_pattern or self.pattern_name or "grid"
         self.calib_metrics = {"status": "running", "step": "charuco"}
@@ -614,27 +626,24 @@ class UiSession:
                 self._run_error = f"input not found: {path}"
                 self.monitor.status = "fail"
                 return
-            # AUTO COMP OFF skips saved auto calibration; manual curve/corners still apply.
-            if self.cfg["calibration"].get("enabled") and not self.auto_comp and not self.manual_calib.active():
-                self._run_error = "enable AUTO COMP before batch capture"
-                self.monitor.status = "fail"
-                return
             from ..source import probe
             info = probe(str(path))
             n_frames = info.n_frames or max(1, int(round(info.duration * float(info.fps))))
             self.monitor.start(time.monotonic(), n_frames, len(self.cfg["passes"]["sequence"]))
             self.control = JobControl(self)
             self._run_error = None
-            apply_auto = bool(self.auto_comp)
+            self.last_output = None
 
             def worker():
                 self.stop_preview_pump()
                 pipe = Pipeline(self.cfg, display=self.display, camera=self.camera, clock=self.clock)
                 try:
-                    pipe.process(path, control=self.control, apply_auto_calib=apply_auto)
+                    result = pipe.process(path, control=self.control, apply_auto_calib=True)
+                    self.last_output = result.output
                     if self.control and not self.control.stopped:
                         self.monitor.finished = True
                         self.monitor.status = "done"
+                        self.clips.refresh(self.outbox_dir())
                 except Exception as e:
                     self._run_error = str(e)
                     if self.control and self.control.stopped:

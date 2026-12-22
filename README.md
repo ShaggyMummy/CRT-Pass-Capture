@@ -191,14 +191,12 @@ about 24 fps; Composite-1 is redrawn only when the pattern or overscan
 changes. Picamera2 live view uses a 640×480 YUV420 `lores` Y plane;
 full `1640×1232` is kept for calibration and capture shots.
 
-**AUTO COMP** defaults to **OFF**. While OFF the DSI preview is the raw
-camera plus CRT pattern, and saved calibration is not applied. Toggle
-`AUTO COMP: ON` on ALIGN or CALIB after manual alignment to apply the
-solved homography / flat-field / tone model. When ON, that model is scaled
-from its recorded capture size (typically 1640×1232) to the live frame
-(640×480 lores preview or any later CAMERA resolution). Flat-field gain is
-capped at 4× and out-of-bounds warp pixels stay black, so the compensated
-CRT image fills the 4:3 pane without border static.
+The CAMERA tab shows the full main-stream capture, scaled with area
+interpolation, so focus and mono quality match the recorded frame. ALIGN
+overscan and rotation each have a LOCK; RST skips locked controls and the
+locks are saved in `work/overscan.json`. CALIB Auto-Calibrate is a closed
+loop that averages frames and writes the solved `CORNERS`, `CURVE` and
+`TONE` values into the same controls Joshua can edit by hand.
 
 The ALIGN tab camera overlay blends the live Pi Camera v2 / simulator
 frame with the CRT pattern. If Picamera2 is unavailable, set
@@ -214,7 +212,7 @@ Six tabs: **CAMERA | ALIGN | CALIB | TONE | RUN | CLIPS**
 
 1. **CAMERA** — shutter, ISO/gain, resolution, fps, contrast, sharpness, EV, AWB, AE auto/manual, and mono method (`LUMA` / `GREEN` / `RED` / `BLUE` / `AVG`). SAVE writes `work/camera.json`.
 2. **ALIGN** — grid / Siemens star / focus bars / corners / ChArUco, camera overlay, overscan L/R/T/B, fine rotation (`0.05°` / `0.5°`), RST and SAVE.
-3. **CALIB** — `AUTO | CURVE | CORNERS` sub-modes. Auto is the ChArUco pass; curve is k1/k2/H-BOW/V-BOW; corners pin TL/TR/BL/BR. Manual values save to `work/manual_calib.json` and apply when AUTO COMP is ON.
+3. **CALIB** — `AUTO | CURVE | CORNERS`. Auto-Calibrate averages frames, solves corners/curve/tone into the live controls, and can be cancelled. Manual values save to `work/manual_calib.json`.
 4. **TONE** — step-wedge LUT plus `-`/`+` steppers for black, white, gamma, contrast, lift, gain and exposure, with RESET and SAVE (`work/tone.json`).
 5. **RUN** — source vs capture, counters, ETA, Pause and Stop. With no `--input`, a procedural SMPTE-style colour-bar demo is used.
 6. **CLIPS** — outbox browser (newest first) with Play/Pause, Prev/Next and Loop in a 4:3 pane.

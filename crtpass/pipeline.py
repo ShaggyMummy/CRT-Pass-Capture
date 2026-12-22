@@ -23,6 +23,33 @@ from .writers.mkv import MkvWriter
 log = logging.getLogger(__name__)
 
 
+def _apply_tone_sidecar(image, cfg):
+    """Apply saved TONE tab black/white/gamma/contrast when the sidecar exists."""
+    import json
+    from pathlib import Path
+    import numpy as np
+    path = Path((cfg.get("paths") or {}).get("work", "work")) / "tone.json"
+    if not path.exists():
+        return image
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return image
+    x = np.asarray(image, dtype=np.float32)
+    black = float(data.get("black_level", 0.0))
+    white = float(data.get("white_level", 1.0))
+    span = max(1e-3, white - black)
+    x = np.clip((x - black) / span, 0.0, 1.0)
+    contrast = float(data.get("contrast", 1.0))
+    x = np.clip((x - 0.5) * contrast + 0.5, 0.0, 1.0)
+    gamma = float(data.get("gamma", 1.0) or 1.0)
+    if gamma != 1.0:
+        x = np.power(x, gamma)
+    gain = float(data.get("gain", 1.0))
+    lift = float(data.get("lift", 0.0))
+    return np.clip((x + lift) * gain, 0.0, 1.0).astype(np.float32)
+
+
 @dataclass
 class JobResult:
     source: str
@@ -154,6 +181,7 @@ class Pipeline:
                     manual = load_manual_calib(self.cfg)
                     if manual.active():
                         rect = apply_manual_calib(rect, manual)
+                    rect = _apply_tone_sidecar(rect, self.cfg)
                     passes[step.pass_name] = extract_content(rect, self.layout, info.width, info.height)
                     if control is not None:
                         control.on_pass(idx, p_i, step.pass_name, step.image, cap, screen)

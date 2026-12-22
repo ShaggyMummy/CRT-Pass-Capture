@@ -113,13 +113,8 @@ class TouchApp:
             Button(pygame.Rect(500, 408, 136, 36), "RST", "cam:reset"),
             Button(pygame.Rect(644, 408, 140, 36), "SAVE", "cam:save"),
         ]
-        # ALIGN — keep AUTO COMP / pattern / DIFF hit targets stable
+        # ALIGN — pattern / DIFF hit targets stay stable
         self.align = WidgetGroup()
-        auto_on = bool(s.auto_comp)
-        self.align.buttons.append(Button(
-            pygame.Rect(528, 56, 256, 44),
-            "AUTO COMP: ON" if auto_on else "AUTO COMP: OFF",
-            "toggle:autocomp", active=auto_on))
         names = [("GRID", "pat:grid"), ("STAR", "pat:siemens"), ("BARS", "pat:focusbars"),
                  ("CORNER", "pat:corners"), ("CHARUCO", "pat:charuco")]
         for i, (lab, act) in enumerate(names):
@@ -132,34 +127,47 @@ class TouchApp:
         self.align.sliders.append(Slider(pygame.Rect(528, 372, 168, 48), "OVERLAY", "opacity",
                                          self.opacity, 0.0, 1.0))
         self.align.buttons.append(Button(pygame.Rect(704, 372, 80, 48), "SAVE", "ov:save"))
-        labels = [("L-", "ov:left:-2"), ("L+", "ov:left:2"),
-                  ("R-", "ov:right:-2"), ("R+", "ov:right:2"),
-                  ("T-", "ov:top:-2"), ("T+", "ov:top:2"),
-                  ("B-", "ov:bottom:-2"), ("B+", "ov:bottom:2")]
-        for i, (lab, act) in enumerate(labels):
-            self.align.buttons.append(Button(pygame.Rect(8 + i * 36, 408, 34, 36), lab, act))
+        locks = [("L", "lock:left", s.overscan.lock_left, 8),
+                 ("R", "lock:right", s.overscan.lock_right, 80),
+                 ("T", "lock:top", s.overscan.lock_top, 152),
+                 ("B", "lock:bottom", s.overscan.lock_bottom, 224),
+                 ("ROT", "lock:rotation", s.overscan.lock_rotation, 300)]
+        for lab, act, locked, x in locks:
+            self.align.buttons.append(Button(pygame.Rect(x, 384, 68 if lab == "ROT" else 64, 22),
+                                             "LOCK" if locked else lab, act, active=locked))
+        labels = [("L-", "ov:left:-2", s.overscan.lock_left), ("L+", "ov:left:2", s.overscan.lock_left),
+                  ("R-", "ov:right:-2", s.overscan.lock_right), ("R+", "ov:right:2", s.overscan.lock_right),
+                  ("T-", "ov:top:-2", s.overscan.lock_top), ("T+", "ov:top:2", s.overscan.lock_top),
+                  ("B-", "ov:bottom:-2", s.overscan.lock_bottom), ("B+", "ov:bottom:2", s.overscan.lock_bottom)]
+        for i, (lab, act, locked) in enumerate(labels):
+            btn = Button(pygame.Rect(8 + i * 36, 408, 34, 36), lab, act)
+            btn.enabled = not locked
+            self.align.buttons.append(btn)
         step = "FINE" if s.rot_fine else "COARSE"
+        rot_locked = s.overscan.lock_rotation
         self.align.buttons += [
             Button(pygame.Rect(300, 408, 36, 36), "R-", "rot:-1"),
             Button(pygame.Rect(338, 408, 36, 36), "R+", "rot:1"),
             Button(pygame.Rect(376, 408, 68, 36), step, "rot:step", active=s.rot_fine),
             Button(pygame.Rect(446, 408, 56, 36), "RST", "ov:reset"),
         ]
+        self.align.buttons[-4].enabled = not rot_locked
+        self.align.buttons[-3].enabled = not rot_locked
         # CALIB
         self.calib = WidgetGroup()
         for i, name in enumerate(("AUTO", "CURVE", "CORNERS")):
             self.calib.buttons.append(Button(
                 pygame.Rect(516 + i * 90, 56, 86, 36), name, f"csub:{name}",
                 active=self.calib_sub == name))
-        self.calib.buttons.append(Button(
-            pygame.Rect(516, 248, 268, 44),
-            "AUTO COMP: ON" if auto_on else "AUTO COMP: OFF",
-            "toggle:autocomp", active=auto_on))
         if self.calib_sub == "AUTO":
+            running = (s._calib_thread is not None and s._calib_thread.is_alive())
             self.calib.buttons += [
-                Button(pygame.Rect(24, 360, 360, 56), "RUN GEOMETRY CAL", "calib:geom"),
-                Button(pygame.Rect(400, 360, 376, 56), "RELOAD FILE", "calib:reload"),
+                Button(pygame.Rect(24, 360, 280, 56), "AUTO-CALIBRATE", "calib:geom"),
+                Button(pygame.Rect(316, 360, 160, 56), "CANCEL", "calib:cancel", danger=True),
+                Button(pygame.Rect(488, 360, 288, 56), "RELOAD FILE", "calib:reload"),
             ]
+            self.calib.buttons[-3].enabled = not running
+            self.calib.buttons[-2].enabled = running
         elif self.calib_sub == "CURVE":
             curve = [("K1-", "cv:k1:-0.02"), ("K1+", "cv:k1:0.02"),
                      ("K2-", "cv:k2:-0.02"), ("K2+", "cv:k2:0.02"),
@@ -276,6 +284,7 @@ class TouchApp:
     def set_mode(self, mode: str) -> None:
         self.mode = mode
         self.session.align_border = mode == "ALIGN"
+        self.session.preview_exact = mode == "CAMERA"
         if mode == "ALIGN":
             self.session.show_pattern(self.session.pattern_name or "grid")
         elif mode == "TONE":
@@ -315,14 +324,13 @@ class TouchApp:
         elif action == "toggle:loupe":
             self.loupe = not self.loupe
             self._ensure_widgets()
-        elif action == "toggle:autocomp":
-            s.set_auto_comp(not s.auto_comp)
-            self._status = "AUTO COMP ON" if s.auto_comp else "AUTO COMP OFF — raw preview"
-            self._ensure_widgets()
         elif action == "calib:geom":
-            self._status = "calibrating geometry…"
-            metrics = s.run_geometry_calibration()
-            self._status = f"geometry {metrics.get('status', '?')}"
+            self._status = "auto-calibrating…"
+            s.start_autocal()
+            self._ensure_widgets()
+        elif action == "calib:cancel":
+            s.cancel_autocal()
+            self._status = "calibration cancelled"
         elif action == "calib:tone":
             self._status = "calibrating tone…"
             info = s.run_tone_calibration()
@@ -357,6 +365,9 @@ class TouchApp:
                 s.nudge_overscan(parts[1], int(parts[2]))
                 ov = s.overscan
                 self._status = f"overscan L{ov.left} R{ov.right} T{ov.top} B{ov.bottom}"
+            self._ensure_widgets()
+        elif action.startswith("lock:"):
+            s.toggle_lock(action.split(":", 1)[1])
             self._ensure_widgets()
         elif action.startswith("rot:"):
             if action == "rot:step":
@@ -518,7 +529,7 @@ class TouchApp:
 
     def _draw_camera(self, surf: pygame.Surface) -> None:
         s = self.session
-        preview = s.last_preview if s.last_preview is not None else s.last_full
+        preview = s.last_full if s.last_full is not None else s.last_preview
         dest = pygame.Rect(12, 56, 476, 340)
         _blit_crt(surf, _gray_rgb(preview), dest)
         pygame.draw.rect(surf, T.LINE, dest, 1)
@@ -572,10 +583,11 @@ class TouchApp:
             color = T.OK if status == "PASS" else (T.DANGER if status == "FAIL" else T.AMBER)
             surf.blit(_font(32).render(status, True, color), (516, 100))
             lines = [
+                f"stage   {m.get('stage', '—')}",
                 f"method  {m.get('method', '—')}",
-                f"corners {m.get('corners', '—')}",
-                f"RMSE    {m.get('rmse', float('nan')):.2f} px" if isinstance(m.get("rmse"), (int, float)) else "RMSE    —",
-                f"flat    {m.get('uniformity', float('nan')):.2f}" if isinstance(m.get("uniformity"), (int, float)) else "flat    —",
+                m.get("summary") or (
+                    f"RMSE    {m.get('rmse', float('nan')):.2f} px" if isinstance(m.get("rmse"), (int, float)) else "RMSE    —"),
+                f"match   {m.get('match', float('nan')):.2f}" if isinstance(m.get("match"), (int, float)) else "match   —",
             ]
             for i, line in enumerate(lines):
                 surf.blit(_font(20).render(line, True, T.TEXT), (516, 140 + i * 24))
@@ -672,9 +684,8 @@ class TouchApp:
         extra = self._status
         if self.mode == "RUN":
             extra = self.session.monitor.status
-        comp = "COMP ON" if self.session.auto_comp else "COMP OFF"
         text = (f"{mode}  {self.session.display_mode}  {self.session.layout.width}x"
-                f"{self.session.layout.height}  {comp}  {extra}")
+                f"{self.session.layout.height}  {extra}")
         surf.blit(_font(20).render(text[:62], True, T.MUTED), (10, y + 7))
         exit_btn = getattr(self, "exit_btn", None)
         if exit_btn is not None:
@@ -780,6 +791,7 @@ def _write_screenshots(app: TouchApp, out: Path) -> None:
             app.session.run_geometry_calibration()
             for _ in range(4):
                 app.tick_preview()
+            app._ensure_widgets()
         if mode == "TONE":
             app.session.run_tone_calibration()
             app.tick_preview()

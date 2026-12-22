@@ -19,6 +19,10 @@ class Camera(ABC):
         """Live view frame. Default: a normal capture (backends may override)."""
         return self.capture()
 
+    def preview_main(self):
+        """Full main-stream frame for the CAMERA tab. Default: same as capture."""
+        return self.capture()
+
     def set_exposure_s(self, seconds: float) -> None:
         self.exposure_s = float(seconds)
         self.exposure_override_s = float(seconds)

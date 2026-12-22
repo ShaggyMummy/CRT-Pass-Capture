@@ -110,7 +110,14 @@ class SimulatedCamera(Camera):
         import cv2
         small = cv2.resize(img, (480, 360), interpolation=cv2.INTER_AREA)
         return Capture(small, timestamp_ns=int(self.clock.now() * 1e9),
-                       meta={"preview": True, "exposure_s": self.current_exposure_s})
+                       meta={"preview": True, "main": False, "exposure_s": self.current_exposure_s})
+
+    def preview_main(self):
+        """Full simulated capture at the configured camera resolution."""
+        from ..strategy import Capture
+        img = self.render(self.clock.now())
+        return Capture(img, timestamp_ns=int(self.clock.now() * 1e9),
+                       meta={"preview": True, "main": True, "exposure_s": self.current_exposure_s})
 
     def set_exposure_s(self, seconds: float) -> None:
         self.exposure_s = float(seconds)

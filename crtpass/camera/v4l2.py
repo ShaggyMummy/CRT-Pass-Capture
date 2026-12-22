@@ -83,6 +83,9 @@ class V4L2Camera(Camera):
     def preview(self):
         return self.capture()
 
+    def preview_main(self):
+        return self.capture()
+
     def close(self) -> None:
         if self.cap is not None:
             self.cap.release()

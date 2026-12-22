@@ -58,7 +58,6 @@ def test_start_run_without_input_uses_demo_not_dot(app, monkeypatch, bad):
 
     monkeypatch.setattr("crtpass.source.probe", guarded)
     app.session.input_path = bad
-    app.session.set_auto_comp(True)
     assert not UiSession.is_source_file(bad)
     src = app.session.resolve_run_source(bad if bad not in (None,) else None)
     assert src.is_file()
@@ -75,7 +74,6 @@ def test_repeated_start_stop_is_idempotent(app, tmp_path):
     from crtpass.cli import make_test_clip
     clip = make_test_clip(tmp_path / "clip.mkv", 24, seconds=0.2, audio=False)
     app.session.input_path = str(clip)
-    app.session.set_auto_comp(True)
     for _ in range(3):
         app.session.start_run()
         app.session.start_run()  # second start while running is a no-op
@@ -118,7 +116,6 @@ def test_calib_keeps_and_restores_align_pattern(app):
 def test_curve_and_corners_change_preview_with_auto_comp_off(app):
     app.session.grab_preview()
     raw = app.session.last_preview.copy()
-    assert app.session.auto_comp is False
     base = app.session.compensation_preview(raw)
     assert np.allclose(base, raw)
     app.session.manual_calib.nudge_curve("k1", 0.25)

@@ -221,6 +221,24 @@ class Picamera2Camera(Camera):
                 self.cam.start()
                 raise
 
+    def preview_main(self):
+        """Exact main-stream capture for the CAMERA tab, using the selected mono mode."""
+        if not self._preview_mode:
+            self.enter_preview()
+        with self._cam_lock:
+            req = self.cam.capture_request()
+            try:
+                md = req.get_metadata()
+                arr = req.make_array("main")
+                gray = _to_gray(arr, self.mono_method)
+            finally:
+                req.release()
+        ts = md.get("SensorTimestamp")
+        meta = {"preview": True, "main": True, "lores": False, "mono": self.mono_method}
+        if ts is not None:
+            meta["exposure_start_s"] = ts / 1e9
+        return Capture(gray, timestamp_ns=ts, meta=meta)
+
     def preview(self):
         """Live view: Y plane for LUMA, main RGB when a channel/AVG method is selected."""
         if not self._preview_mode:
