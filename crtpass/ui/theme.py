@@ -24,5 +24,5 @@ OK = (80, 200, 120)
 WHITE = (245, 246, 242)
 BLACK = (0, 0, 0)
 
-TABS = ("ALIGN", "CALIB", "TONE", "RUN")
+TABS = ("CAMERA", "ALIGN", "CALIB", "TONE", "RUN", "CLIPS")
 TAB_W = UI_W // len(TABS)

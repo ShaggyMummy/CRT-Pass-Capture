@@ -70,7 +70,7 @@ def test_toggle_and_tab_or_overscan_do_not_silently_enable(app):
     assert app.session.auto_comp is True
     app.session.nudge_overscan("left", 2)
     assert app.session.auto_comp is True
-    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(80, 20)))
+    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(200, 20)))
     assert app.mode == "ALIGN"
     app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(650, 70)))
     assert app.session.auto_comp is False

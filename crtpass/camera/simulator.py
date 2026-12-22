@@ -32,6 +32,8 @@ class SimulatedCamera(Camera):
         self.period = 1.0 / self.fps
         self.exposure_s = float(cfg.get("exposure_us", 8000)) / 1e6
         self.analogue_gain = float(cfg.get("analogue_gain", 1.0))
+        self.mono_method = str(cfg.get("mono", "LUMA"))
+        self.contrast = float(cfg.get("contrast", 1.0))
         self.blur_sigma = float(cfg.get("blur_sigma", 1.0))
         self.gamma = float(cfg.get("phosphor_gamma", 2.2))
         self.noise_sigma = float(cfg.get("noise_sigma", 0.003))
@@ -96,6 +98,8 @@ class SimulatedCamera(Camera):
             cam = cam * float(self.analogue_gain)
         if self.noise_sigma > 0:
             cam = cam + self.rng.normal(0, self.noise_sigma, cam.shape).astype(np.float32)
+        if self.contrast and self.contrast != 1.0:
+            cam = (cam - 0.5) * float(self.contrast) + 0.5
         return np.clip(cam, 0, 1).astype(np.float32)
 
     def preview(self):

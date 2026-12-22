@@ -12,6 +12,7 @@ import logging
 import cv2
 import numpy as np
 
+from ..mono import to_mono
 from ..strategy import Capture
 from . import Camera
 
@@ -33,17 +34,38 @@ class V4L2Camera(Camera):
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         self.exposure_s = float(cfg.get("exposure_us", 8000)) / 1e6
         self.analogue_gain = float(cfg.get("analogue_gain", 1.0))
+        self.mono_method = str(cfg.get("mono", "LUMA"))
         self.counter = 0
+        self._apply_v4l2_controls()
+
+    def _apply_v4l2_controls(self) -> None:
+        if self.cap is None:
+            return
+        try:
+            self.cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)  # manual on many UVC cams
+            self.cap.set(cv2.CAP_PROP_EXPOSURE, float(self.exposure_s))
+            self.cap.set(cv2.CAP_PROP_GAIN, float(self.analogue_gain))
+        except Exception:
+            pass
+
+    def set_exposure_s(self, seconds: float) -> None:
+        self.exposure_s = float(seconds)
+        self.exposure_override_s = float(seconds)
+        self._apply_v4l2_controls()
+
+    def set_analogue_gain(self, gain: float) -> None:
+        self.analogue_gain = float(max(0.1, gain))
+        self._apply_v4l2_controls()
 
     def _read(self) -> np.ndarray | None:
         ok, frame = self.cap.read()
         if not ok or frame is None:
             return None
         if frame.ndim == 3:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            img = to_mono(rgb, self.mono_method)
         else:
-            gray = frame
-        img = gray.astype(np.float32) / 255.0
+            img = to_mono(frame, self.mono_method)
         if self.analogue_gain and self.analogue_gain != 1.0:
             img = np.clip(img * float(self.analogue_gain), 0.0, 1.0)
         return img

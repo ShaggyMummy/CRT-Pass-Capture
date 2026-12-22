@@ -69,19 +69,24 @@ def test_headless_render_is_800x480(app):
 
 
 def test_tab_touch_switches_modes(app):
-    # CALIB tab is the second quarter of the 800 px bar
-    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(300, 20)))
+    # six tabs across the 800 px bar: CAMERA ALIGN CALIB TONE RUN CLIPS
+    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(60, 20)))
+    assert app.mode == "CAMERA"
+    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(330, 20)))
     assert app.mode == "CALIB"
-    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(500, 20)))
+    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(460, 20)))
     assert app.mode == "TONE"
-    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(700, 20)))
+    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(600, 20)))
     assert app.mode == "RUN"
-    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(80, 20)))
+    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(740, 20)))
+    assert app.mode == "CLIPS"
+    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(200, 20)))
     assert app.mode == "ALIGN"
 
 
 def test_align_pattern_and_diff_toggle(app):
     # AUTO COMP sits at the top of the right column; STAR is the second pattern button
+    app.set_mode("ALIGN")
     app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(650, 160)))
     assert app.session.pattern_name == "siemens"
     app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(560, 340)))

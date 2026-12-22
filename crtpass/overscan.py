@@ -20,15 +20,27 @@ from .aspect import to_square_pixels
 MAX_MARGIN_FRAC = 0.30  # keep at least 40% of each axis active
 
 
+FINE_ROT_DEG = 0.05
+COARSE_ROT_DEG = 0.5
+MAX_ROT_DEG = 8.0
+
+
 @dataclass
 class Overscan:
     left: int = 0
     right: int = 0
     top: int = 0
     bottom: int = 0
+    rotation_deg: float = 0.0
 
     def as_dict(self) -> dict:
-        return {k: int(v) for k, v in asdict(self).items()}
+        return {
+            "left": int(self.left),
+            "right": int(self.right),
+            "top": int(self.top),
+            "bottom": int(self.bottom),
+            "rotation_deg": round(float(self.rotation_deg), 3),
+        }
 
     @classmethod
     def from_dict(cls, data: dict | None) -> "Overscan":
@@ -38,6 +50,7 @@ class Overscan:
             right=int(data.get("right", 0) or 0),
             top=int(data.get("top", 0) or 0),
             bottom=int(data.get("bottom", 0) or 0),
+            rotation_deg=float(data.get("rotation_deg", 0.0) or 0.0),
         )
 
     def clamp(self, width: int, height: int) -> "Overscan":
@@ -51,15 +64,21 @@ class Overscan:
             right = max(0, width - 8 - left)
         if top + bottom >= height - 8:
             bottom = max(0, height - 8 - top)
-        return Overscan(left, right, top, bottom)
+        rot = float(np.clip(self.rotation_deg, -MAX_ROT_DEG, MAX_ROT_DEG))
+        return Overscan(left, right, top, bottom, rot)
 
     def nudge(self, edge: str, delta: int, width: int, height: int) -> "Overscan":
         cur = self.clamp(width, height)
         vals = cur.as_dict()
-        if edge not in vals:
+        if edge not in ("left", "right", "top", "bottom"):
             raise ValueError(f"unknown overscan edge {edge!r}")
-        vals[edge] = vals[edge] + int(delta)
+        vals[edge] = int(vals[edge]) + int(delta)
         return Overscan.from_dict(vals).clamp(width, height)
+
+    def nudge_rotation(self, delta_deg: float, width: int, height: int) -> "Overscan":
+        cur = self.clamp(width, height)
+        cur.rotation_deg = float(cur.rotation_deg) + float(delta_deg)
+        return cur.clamp(width, height)
 
     def safe_rect(self, width: int, height: int) -> tuple[int, int, int, int]:
         c = self.clamp(width, height)
@@ -69,7 +88,7 @@ class Overscan:
         return (x, y, w, h)
 
     def active(self) -> bool:
-        return any((self.left, self.right, self.top, self.bottom))
+        return any((self.left, self.right, self.top, self.bottom)) or abs(self.rotation_deg) > 1e-6
 
 
 def content_rect(overscan: Overscan, width: int, height: int) -> tuple[int, int, int, int]:
@@ -102,6 +121,12 @@ def apply_overscan(frame: np.ndarray, overscan: Overscan, *, border: bool = Fals
     fitted = cv2.resize(src, (vw, vh), interpolation=cv2.INTER_AREA
                         if vw < w or vh < h else cv2.INTER_LINEAR)
     out[vy:vy + vh, vx:vx + vw] = np.clip(fitted, 0.0, 1.0)
+    if abs(ov.rotation_deg) > 1e-6:
+        cx = vx + vw / 2.0
+        cy = vy + vh / 2.0
+        M = cv2.getRotationMatrix2D((cx, cy), float(ov.rotation_deg), 1.0)
+        out = cv2.warpAffine(out, M, (w, h), flags=cv2.INTER_LINEAR,
+                             borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     if border:
         sx, sy, sw, sh = ov.safe_rect(w, h)
         t = 2

@@ -57,6 +57,6 @@ def test_overscan_save_load_sidecar_overrides_config(tmp_path):
     assert loaded.left == 2
     save_overscan(Overscan(8, 6, 4, 4), tmp_path / "overscan.json")
     again = load_overscan(cfg)
-    assert again.as_dict() == {"left": 8, "right": 6, "top": 4, "bottom": 4}
+    assert again.as_dict() == {"left": 8, "right": 6, "top": 4, "bottom": 4, "rotation_deg": 0.0}
     raw = json.loads((tmp_path / "overscan.json").read_text())
     assert raw["left"] == 8

@@ -146,6 +146,10 @@ class Pipeline:
                         rect = calib.correct(warped, mask=mask)
                     else:
                         rect = calib.correct(verifier.rectify(cap))
+                    from .manual_calib import apply_manual_calib, load_manual_calib
+                    manual = load_manual_calib(self.cfg)
+                    if manual.active():
+                        rect = apply_manual_calib(rect, manual)
                     passes[step.pass_name] = extract_content(rect, self.layout, info.width, info.height)
                     if control is not None:
                         control.on_pass(idx, p_i, step.pass_name, step.image, cap, screen)

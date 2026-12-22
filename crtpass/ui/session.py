@@ -26,7 +26,14 @@ from ..layout import Layout
 from ..marker import MARKER_CELLS
 from ..patterns import render_pattern
 from ..pipeline import Pipeline
-from ..overscan import Overscan, OverscanDisplay, apply_overscan, load_overscan, save_overscan
+from ..camera.settings import (CameraSettings, load_camera_settings, save_camera_settings)
+from ..clips import ClipPlayer
+from ..demo_bars import render_colorbars, write_demo_clip
+from ..manual_calib import (ManualCalib, apply_manual_calib, load_manual_calib,
+                            save_manual_calib)
+from ..mono import to_mono
+from ..overscan import (COARSE_ROT_DEG, FINE_ROT_DEG, Overscan, OverscanDisplay,
+                        apply_overscan, load_overscan, save_overscan)
 from ..scopes import downscale, field_exposure_seconds
 from ..tone import calibrate_tone
 
@@ -115,7 +122,16 @@ class UiSession:
         if cfg["backend"]["camera"] == "simulator":
             cam_cfg.update(cfg["simulator"])
         cam_cfg.setdefault("preview_lores", tuple(cfg.get("ui", {}).get("preview_lores", (640, 480))))
+        self.camera_settings = load_camera_settings(cfg)
+        cam_cfg["mono"] = self.camera_settings.mono
+        if cfg["backend"]["camera"] != "simulator":
+            cam_cfg["width"] = self.camera_settings.width
+            cam_cfg["height"] = self.camera_settings.height
         self.camera = make_camera(cfg["backend"]["camera"], cam_cfg, self.clock, self.display)
+        self.manual_calib = load_manual_calib(cfg)
+        self.rot_fine = True
+        self.clips = ClipPlayer()
+        self.demo_t = 0.0
         # Auto compensation stays OFF until Joshua finishes manual alignment.
         self.auto_comp = False
         self._preview_lock = threading.Lock()
@@ -142,7 +158,12 @@ class UiSession:
         self.lift = 0.0
         self.gamma = 1.0
         self.gain = 1.0
+        self.black_level = 0.0
+        self.white_level = 1.0
+        self.contrast = 1.0
+        self._load_tone_sidecar()
         self.input_path = input_path
+        self.apply_camera_settings(self.camera_settings)
         from ..monitor import RunMonitor
         self.monitor = RunMonitor()
         self.control: JobControl | None = None
@@ -192,12 +213,9 @@ class UiSession:
         return self.pattern
 
     def _decode_preview(self, image: np.ndarray) -> np.ndarray:
-        img = np.asarray(image)
-        if img.ndim == 3:
-            img = img[..., :3].astype(np.float32).mean(axis=2)
-            if img.size and float(np.max(img)) > 1.5:
-                img = img / 255.0
-        return img.astype(np.float32)
+        method = getattr(self, "camera_settings", None)
+        name = method.mono if method is not None else "LUMA"
+        return to_mono(image, name)
 
     def grab_preview(self) -> np.ndarray:
         """Return the latest preview. Prefer the background pump when it is running."""
@@ -250,7 +268,7 @@ class UiSession:
     def pattern_preview(self) -> np.ndarray:
         """Cached CRT pattern resampled to the preview pane size."""
         ov = self.overscan
-        key = (self.pattern_name, ov.left, ov.right, ov.top, ov.bottom,
+        key = (self.pattern_name, ov.left, ov.right, ov.top, ov.bottom, ov.rotation_deg,
                self.align_border, self.preview_w, self.preview_h, id(self.pattern))
         if self._pattern_preview is None or self._pattern_preview_key != key:
             self._pattern_preview = downscale(self.pattern, self.preview_w, self.preview_h)
@@ -272,6 +290,8 @@ class UiSession:
                 full = preview
             rect, mask = self.calib.rectify_capture_masked(full, self.layout)
             corr = self.calib.correct(rect, mask=mask)
+            if self.manual_calib.active():
+                corr = apply_manual_calib(corr, self.manual_calib)
             return downscale(corr, self.preview_w, self.preview_h)
         except Exception as e:
             log.debug("compensation preview failed: %s", e)
@@ -348,6 +368,118 @@ class UiSession:
         self.cfg.setdefault("ui", {})["overscan"] = self.overscan.as_dict()
         return path
 
+    def rotation_step(self) -> float:
+        return FINE_ROT_DEG if self.rot_fine else COARSE_ROT_DEG
+
+    def nudge_rotation(self, direction: int) -> Overscan:
+        self.overscan = self.overscan.nudge_rotation(direction * self.rotation_step(),
+                                                     self.layout.width, self.layout.height)
+        self.show_pattern(self.pattern_name)
+        return self.overscan
+
+    def reset_rotation(self) -> Overscan:
+        self.overscan.rotation_deg = 0.0
+        self.show_pattern(self.pattern_name)
+        return self.overscan
+
+    def camera_path(self) -> Path:
+        return Path(self.cfg["paths"]["work"]) / "camera.json"
+
+    def apply_camera_settings(self, settings: CameraSettings | None = None) -> CameraSettings:
+        if settings is not None:
+            self.camera_settings = settings.clamp()
+        s = self.camera_settings
+        self.analogue_gain = float(s.analogue_gain)
+        if hasattr(self.camera, "apply_ui_settings"):
+            try:
+                self.camera.apply_ui_settings(s)
+            except Exception as e:
+                log.debug("camera settings: %s", e)
+        else:
+            if hasattr(self.camera, "set_exposure_s") and not s.ae_auto:
+                self.camera.set_exposure_s(s.exposure_s)
+            if hasattr(self.camera, "set_analogue_gain"):
+                self.camera.set_analogue_gain(s.analogue_gain)
+            if hasattr(self.camera, "mono_method"):
+                self.camera.mono_method = s.mono
+            if hasattr(self.camera, "contrast"):
+                self.camera.contrast = s.contrast
+        return s
+
+    def save_camera_settings(self) -> Path:
+        return save_camera_settings(self.camera_settings, self.camera_path())
+
+    def reset_camera_settings(self) -> CameraSettings:
+        self.camera_settings = CameraSettings()
+        return self.apply_camera_settings()
+
+    def manual_calib_path(self) -> Path:
+        return Path(self.cfg["paths"]["work"]) / "manual_calib.json"
+
+    def save_manual_calib(self) -> Path:
+        return save_manual_calib(self.manual_calib, self.manual_calib_path())
+
+    def tone_path(self) -> Path:
+        return Path(self.cfg["paths"]["work"]) / "tone.json"
+
+    def _load_tone_sidecar(self) -> None:
+        path = Path(self.cfg["paths"]["work"]) / "tone.json"
+        if not path.exists():
+            return
+        try:
+            import json
+            data = json.loads(path.read_text())
+            self.lift = float(data.get("lift", self.lift))
+            self.gamma = float(data.get("gamma", self.gamma))
+            self.gain = float(data.get("gain", self.gain))
+            self.black_level = float(data.get("black_level", self.black_level))
+            self.white_level = float(data.get("white_level", self.white_level))
+            self.contrast = float(data.get("contrast", self.contrast))
+        except Exception:
+            pass
+
+    def save_tone(self) -> Path:
+        import json
+        path = self.tone_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "lift": self.lift, "gamma": self.gamma, "gain": self.gain,
+            "black_level": self.black_level, "white_level": self.white_level,
+            "contrast": self.contrast,
+        }, indent=2) + "\n")
+        return path
+
+    def reset_tone(self) -> None:
+        self.lift = 0.0
+        self.gamma = 1.0
+        self.gain = 1.0
+        self.black_level = 0.0
+        self.white_level = 1.0
+        self.contrast = 1.0
+
+    def tone_preview(self, preview: np.ndarray) -> np.ndarray:
+        x = np.asarray(preview, dtype=np.float32)
+        span = max(1e-3, float(self.white_level) - float(self.black_level))
+        x = np.clip((x - float(self.black_level)) / span, 0.0, 1.0)
+        x = np.clip((x - 0.5) * float(self.contrast) + 0.5, 0.0, 1.0)
+        from ..scopes import apply_lift_gamma_gain
+        return apply_lift_gamma_gain(x, self.lift, self.gamma, self.gain)
+
+    def ensure_demo_input(self) -> Path:
+        work = Path(self.cfg["paths"]["work"])
+        path = work / "demo_colorbars.mkv"
+        if not path.exists():
+            write_demo_clip(path, seconds=2.0, fps=24.0, width=640, height=480)
+        return path
+
+    def demo_frame(self) -> np.ndarray:
+        rgb = render_colorbars(640, 480, t=self.demo_t, fps=24.0)
+        self.demo_t += 1.0 / 24.0
+        return rgb.astype(np.float32).mean(axis=2) / 255.0
+
+    def outbox_dir(self) -> Path:
+        return Path(self.cfg["paths"]["outbox"])
+
     # ---- calibration ---------------------------------------------------
     def run_geometry_calibration(self) -> dict:
         """Flash ChArUco, fiducials, white and black; save the model."""
@@ -418,9 +550,13 @@ class UiSession:
             return
         path = Path(src or self.input_path or "")
         if not path.exists():
-            self._run_error = f"input not found: {path}"
-            self.monitor.status = "fail"
-            return
+            try:
+                path = self.ensure_demo_input()
+                self.input_path = str(path)
+            except Exception as e:
+                self._run_error = f"input not found and demo failed: {e}"
+                self.monitor.status = "fail"
+                return
         if self.cfg["calibration"].get("enabled") and not self.auto_comp:
             self._run_error = "enable AUTO COMP before batch capture"
             self.monitor.status = "fail"
@@ -473,6 +609,10 @@ class UiSession:
     def close(self) -> None:
         self.stop_preview_pump()
         self.stop_run()
+        try:
+            self.clips.close()
+        except Exception:
+            pass
         try:
             self.camera.close()
         except Exception:

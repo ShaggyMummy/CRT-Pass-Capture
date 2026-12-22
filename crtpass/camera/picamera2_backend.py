@@ -34,24 +34,16 @@ from pathlib import Path
 
 import numpy as np
 
+from ..mono import needs_color_preview, to_mono
 from ..strategy import Capture
 from . import Camera
 
 log = logging.getLogger(__name__)
 
 
-def _to_gray(arr: np.ndarray) -> np.ndarray:
-    """Convert a Picamera2 main-stream array to grayscale float32 in [0, 1]."""
-    a = np.asarray(arr)
-    if a.ndim == 2:
-        g = a.astype(np.float32)
-    elif a.ndim == 3:
-        g = a[..., :3].astype(np.float32).mean(axis=2)
-    else:
-        raise ValueError(f"unexpected camera array shape {a.shape}")
-    if g.size and float(np.max(g)) > 1.5:
-        g = g / 255.0
-    return np.clip(g, 0.0, 1.0).astype(np.float32)
+def _to_gray(arr: np.ndarray, method: str = "LUMA") -> np.ndarray:
+    """Convert a Picamera2 array to grayscale float32 in [0, 1]."""
+    return to_mono(arr, method)
 
 
 class Picamera2Camera(Camera):
@@ -63,6 +55,7 @@ class Picamera2Camera(Camera):
         self.exposure_override_s = None
         self.analogue_gain = float(cfg.get("analogue_gain", 1.0))
         self._preview_mode = False
+        self.mono_method = str(cfg.get("mono", "LUMA"))
         self.save_raw = bool(cfg.get("save_raw_dng", False))
         self.raw_dir = Path(cfg.get("raw_dir", "work/raw"))
         self.counter = 0
@@ -144,21 +137,59 @@ class Picamera2Camera(Camera):
         self.analogue_gain = float(max(0.1, gain))
         self.cam.set_controls({"AnalogueGain": self.analogue_gain})
 
+    def apply_ui_settings(self, settings) -> None:
+        """Apply CAMERA-tab controls. Resolution changes reconfigure the streams."""
+        self.mono_method = str(getattr(settings, "mono", self.mono_method))
+        size = (int(settings.width), int(settings.height))
+        reconfig = size != tuple(self._main_size)
+        if reconfig:
+            self.cam.stop()
+            self._main_size = size
+        try:
+            controls = {
+                "AeEnable": bool(settings.ae_auto),
+                "AwbEnable": bool(settings.awb_auto),
+                "AnalogueGain": float(settings.analogue_gain),
+            }
+            if not settings.ae_auto:
+                controls["ExposureTime"] = int(round(float(settings.exposure_s) * 1e6))
+            for key, attr in (("Contrast", "contrast"), ("Sharpness", "sharpness"),
+                              ("ExposureValue", "ev")):
+                if key in getattr(self.cam, "camera_controls", {}):
+                    controls[key] = float(getattr(settings, attr))
+            self.cam.set_controls(controls)
+            self.analogue_gain = float(settings.analogue_gain)
+            self.exposure_s = float(settings.exposure_s)
+            self.exposure_override_s = None if settings.ae_auto else float(settings.exposure_s)
+            self._applied_exposure_us = None
+        except Exception as e:
+            log.debug("picamera2 UI controls: %s", e)
+        if reconfig:
+            if self._preview_mode:
+                self._configure_preview()
+            else:
+                self._configure_still()
+            self.cam.start()
+
     def preview(self):
-        """Live view from the lores Y plane (already grayscale, no RGB convert)."""
+        """Live view: Y plane for LUMA, main RGB when a channel/AVG method is selected."""
         if not self._preview_mode:
             self.enter_preview()
         req = self.cam.capture_request()
         try:
-            arr = req.make_array("lores")
             md = req.get_metadata()
+            if needs_color_preview(self.mono_method):
+                arr = req.make_array("main")
+                gray = _to_gray(arr, self.mono_method)
+            else:
+                arr = req.make_array("lores")
+                h, w = self._lores_size[1], self._lores_size[0]
+                gray = _to_gray(np.asarray(arr)[:h, :w], "LUMA")
         finally:
             req.release()
-        h, w = self._lores_size[1], self._lores_size[0]
-        y = np.asarray(arr)[:h, :w]
-        gray = _to_gray(y)
         ts = md.get("SensorTimestamp")
-        meta = {"preview": True, "lores": True}
+        meta = {"preview": True, "lores": not needs_color_preview(self.mono_method),
+                "mono": self.mono_method}
         if ts is not None:
             meta["exposure_start_s"] = ts / 1e9
         return Capture(gray, timestamp_ns=ts, meta=meta)
@@ -186,7 +217,7 @@ class Picamera2Camera(Camera):
                     log.warning("DNG save failed: %s", e)
         finally:
             req.release()
-        gray = _to_gray(arr)
+        gray = _to_gray(arr, self.mono_method)
         del arr
         ts = md.get("SensorTimestamp")
         meta = {"ExposureTime": md.get("ExposureTime"), "capture_index": self.counter}

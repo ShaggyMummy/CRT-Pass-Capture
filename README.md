@@ -88,7 +88,7 @@ flowchart LR
 | `crtpass/scopes.py` | luma histogram, waveform, clipping and Laplacian focus meter |
 | `crtpass/tone.py` | step-wedge tone curve and 256-entry LUT |
 | `crtpass/monitor.py` | batch-run counters, progress, elapsed time and ETA |
-| `crtpass/ui/` | 800×480 four-mode touchscreen (align, calib, tone, run) |
+| `crtpass/ui/` | 800×480 six-tab touchscreen (camera, align, calib, tone, run, clips) |
 
 ## How a pass is captured
 
@@ -198,17 +198,20 @@ The ALIGN tab camera overlay blends the live Pi Camera v2 / simulator
 frame with the CRT pattern. If Picamera2 is unavailable, set
 `backend.camera: v4l2` to preview through OpenCV/V4L2.
 
-Curtis overscan: ALIGN has L/R/T/B steppers, **RST** and **SAVE**. Margins
-shrink the active picture into a 4:3 safe rectangle on Composite-1 with
-black outside it. SAVE writes `work/overscan.json` and reloads on the next
-launch; `ui.overscan` in the YAML is the fallback.
+Curtis overscan: ALIGN has L/R/T/B steppers, fine rotation, **RST** and **SAVE**.
+Margins shrink the active picture into a 4:3 safe rectangle on Composite-1 with
+black outside it; rotation turns that safe-area image and leaves a black surround.
+SAVE writes `work/overscan.json` and reloads on the next launch; `ui.overscan`
+in the YAML is the fallback.
 
-Four modes:
+Six tabs: **CAMERA | ALIGN | CALIB | TONE | RUN | CLIPS**
 
-1. **ALIGN** — grid / Siemens star / focus bars / corners / ChArUco on the CRT, camera overlay, diff view, loupe and focus meter on the DSI panel.
-2. **CALIB** — one-tap ChArUco + fiducial + white/black pass; shows RMSE, uniformity and pass/fail.
-3. **TONE** — step-wedge LUT, field-locked exposure (1/2/4/6 NTSC fields), analogue gain, lift/gamma/gain, histogram and waveform with clip flags.
-4. **RUN** — source vs capture, pass/frame counters, progress, elapsed, ETA, Pause and Stop.
+1. **CAMERA** — shutter, ISO/gain, resolution, fps, contrast, sharpness, EV, AWB, AE auto/manual, and mono method (`LUMA` / `GREEN` / `RED` / `BLUE` / `AVG`). SAVE writes `work/camera.json`.
+2. **ALIGN** — grid / Siemens star / focus bars / corners / ChArUco, camera overlay, overscan L/R/T/B, fine rotation (`0.05°` / `0.5°`), RST and SAVE.
+3. **CALIB** — `AUTO | CURVE | CORNERS` sub-modes. Auto is the ChArUco pass; curve is k1/k2/H-BOW/V-BOW; corners pin TL/TR/BL/BR. Manual values save to `work/manual_calib.json` and apply when AUTO COMP is ON.
+4. **TONE** — step-wedge LUT plus `-`/`+` steppers for black, white, gamma, contrast, lift, gain and exposure, with RESET and SAVE (`work/tone.json`).
+5. **RUN** — source vs capture, counters, ETA, Pause and Stop. With no `--input`, a procedural SMPTE-style colour-bar demo is used.
+6. **CLIPS** — outbox browser (newest first) with Play/Pause, Prev/Next and Loop in a 4:3 pane.
 
 Simulator / CI (no Pi, no CRT):
 
