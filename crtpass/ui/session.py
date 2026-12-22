@@ -114,7 +114,15 @@ class UiSession:
         cam_cfg = dict(cfg["camera"])
         if cfg["backend"]["camera"] == "simulator":
             cam_cfg.update(cfg["simulator"])
+        cam_cfg.setdefault("preview_lores", tuple(cfg.get("ui", {}).get("preview_lores", (640, 480))))
         self.camera = make_camera(cfg["backend"]["camera"], cam_cfg, self.clock, self.display)
+        # Auto compensation stays OFF until Joshua finishes manual alignment.
+        self.auto_comp = False
+        self._preview_lock = threading.Lock()
+        self._preview_stop = threading.Event()
+        self._preview_thread: threading.Thread | None = None
+        self._pattern_preview = None
+        self._pattern_preview_key = None
         self.preview_w = int(cfg["ui"]["preview_width"])
         self.preview_h = int(cfg["ui"]["preview_height"])
         self.pattern_name = "grid"
@@ -141,6 +149,7 @@ class UiSession:
         self._run_thread: threading.Thread | None = None
         self._run_error: str | None = None
         self.show_pattern(self.pattern_name)
+        self.start_preview_pump()
 
     def _open_display(self):
         d = self.cfg["display"]
@@ -177,23 +186,107 @@ class UiSession:
         self.pattern_raw = raw
         # Overlay reference is the frame actually shown on Composite-1.
         self.pattern = apply_overscan(raw, self.overscan, border=self.align_border)
+        self._pattern_preview = None
+        self._pattern_preview_key = None
         self.display.show(raw)
         return self.pattern
 
-    def grab_preview(self) -> np.ndarray:
-        cap = self.camera.preview() if hasattr(self.camera, "preview") else self.camera.capture()
-        if cap is None or cap.image is None:
-            return self.last_preview
-        img = np.asarray(cap.image)
+    def _decode_preview(self, image: np.ndarray) -> np.ndarray:
+        img = np.asarray(image)
         if img.ndim == 3:
             img = img[..., :3].astype(np.float32).mean(axis=2)
             if img.size and float(np.max(img)) > 1.5:
                 img = img / 255.0
-        self.last_full = img.astype(np.float32)
-        self.last_preview = downscale(self.last_full, self.preview_w, self.preview_h)
+        return img.astype(np.float32)
+
+    def grab_preview(self) -> np.ndarray:
+        """Return the latest preview. Prefer the background pump when it is running."""
+        if self._preview_thread is not None and self._preview_thread.is_alive():
+            with self._preview_lock:
+                preview = self.last_preview
+            if preview is not None and float(np.max(preview)) > 1e-4:
+                return preview
+        cap = self.camera.preview() if hasattr(self.camera, "preview") else self.camera.capture()
+        if cap is None or cap.image is None:
+            return self.last_preview
+        img = self._decode_preview(cap.image)
+        with self._preview_lock:
+            self.last_full = img
+            self.last_preview = downscale(img, self.preview_w, self.preview_h)
         return self.last_preview
 
+    def start_preview_pump(self) -> None:
+        if self._preview_thread is not None and self._preview_thread.is_alive():
+            return
+        self._preview_stop.clear()
+
+        def loop():
+            while not self._preview_stop.is_set():
+                if self.monitor.status == "running":
+                    self._preview_stop.wait(0.05)
+                    continue
+                try:
+                    cap = self.camera.preview() if hasattr(self.camera, "preview") else self.camera.capture()
+                    if cap is None or cap.image is None:
+                        continue
+                    img = self._decode_preview(cap.image)
+                    small = downscale(img, self.preview_w, self.preview_h)
+                    with self._preview_lock:
+                        self.last_full = img
+                        self.last_preview = small
+                except Exception as e:
+                    log.debug("preview pump: %s", e)
+                    self._preview_stop.wait(0.05)
+
+        self._preview_thread = threading.Thread(target=loop, name="crtpass-preview", daemon=True)
+        self._preview_thread.start()
+
+    def stop_preview_pump(self) -> None:
+        self._preview_stop.set()
+        if self._preview_thread is not None:
+            self._preview_thread.join(timeout=1.0)
+            self._preview_thread = None
+
+    def pattern_preview(self) -> np.ndarray:
+        """Cached CRT pattern resampled to the preview pane size."""
+        ov = self.overscan
+        key = (self.pattern_name, ov.left, ov.right, ov.top, ov.bottom,
+               self.align_border, self.preview_w, self.preview_h, id(self.pattern))
+        if self._pattern_preview is None or self._pattern_preview_key != key:
+            self._pattern_preview = downscale(self.pattern, self.preview_w, self.preview_h)
+            self._pattern_preview_key = key
+        return self._pattern_preview
+
+    def compensation_preview(self, preview: np.ndarray) -> np.ndarray:
+        """Apply saved geometry/tone compensation only when AUTO COMP is ON."""
+        if not self.auto_comp or self.calib is None or preview is None:
+            return preview
+        try:
+            # Preview is already small; rectify against a matching layout scale
+            # by upscaling to display size only when compensation is enabled.
+            full = self.last_full if self.last_full is not None else preview
+            rect = self.calib.rectify_capture(full, self.layout)
+            corr = self.calib.correct(rect)
+            return downscale(corr, self.preview_w, self.preview_h)
+        except Exception as e:
+            log.debug("compensation preview failed: %s", e)
+            return preview
+
+    def set_auto_comp(self, enabled: bool) -> bool:
+        self.auto_comp = bool(enabled)
+        if self.auto_comp and self.calib is None:
+            path = Path(self.cfg["paths"]["calibration"])
+            if path.exists():
+                self.calib = Calibration.load(path, bool(self.cfg["calibration"].get("apply_gamma", True)))
+        return self.auto_comp
+
     def grab_full(self) -> np.ndarray:
+        # pause live preview so a full-res still capture can run
+        pumping = self._preview_thread is not None and self._preview_thread.is_alive()
+        if pumping:
+            self.stop_preview_pump()
+        if hasattr(self.camera, "enter_still"):
+            self.camera.enter_still()
         # settle a couple of frames after a pattern change
         for _ in range(2):
             cap = self.camera.capture()
@@ -202,9 +295,14 @@ class UiSession:
             cap = self.camera.capture()
         if cap is None:
             raise CalibrationError("camera returned no frame")
-        self.last_full = cap.image
-        self.last_preview = downscale(cap.image, self.preview_w, self.preview_h)
-        return cap.image
+        img = self._decode_preview(cap.image)
+        self.last_full = img
+        self.last_preview = downscale(img, self.preview_w, self.preview_h)
+        if hasattr(self.camera, "enter_preview"):
+            self.camera.enter_preview()
+        if pumping:
+            self.start_preview_pump()
+        return img
 
     def apply_exposure_fields(self, fields: int) -> None:
         self.exposure_fields = int(fields)
@@ -311,6 +409,10 @@ class UiSession:
             self._run_error = f"input not found: {path}"
             self.monitor.status = "fail"
             return
+        if self.cfg["calibration"].get("enabled") and not self.auto_comp:
+            self._run_error = "enable AUTO COMP before batch capture"
+            self.monitor.status = "fail"
+            return
         from ..source import probe
         info = probe(str(path))
         n_frames = info.n_frames or max(1, int(round(info.duration * float(info.fps))))
@@ -319,6 +421,7 @@ class UiSession:
         self._run_error = None
 
         def worker():
+            self.stop_preview_pump()
             pipe = Pipeline(self.cfg, display=self.display, camera=self.camera, clock=self.clock)
             try:
                 pipe.process(path, control=self.control)
@@ -334,6 +437,12 @@ class UiSession:
                 log.exception("batch run failed")
             finally:
                 pipe.close()
+                if hasattr(self.camera, "enter_preview"):
+                    try:
+                        self.camera.enter_preview()
+                    except Exception:
+                        pass
+                self.start_preview_pump()
 
         self._run_thread = threading.Thread(target=worker, name="crtpass-run", daemon=True)
         self._run_thread.start()
@@ -350,6 +459,7 @@ class UiSession:
             self.control.stop()
 
     def close(self) -> None:
+        self.stop_preview_pump()
         self.stop_run()
         try:
             self.camera.close()

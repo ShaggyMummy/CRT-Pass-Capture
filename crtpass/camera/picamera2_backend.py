@@ -67,17 +67,15 @@ class Picamera2Camera(Camera):
         self.raw_dir = Path(cfg.get("raw_dir", "work/raw"))
         self.counter = 0
         self.cam = Picamera2()
-        size = (int(cfg.get("width", 2028)), int(cfg.get("height", 1520)))
-        kwargs = {"main": {"format": "RGB888", "size": size},
-                  "buffer_count": int(cfg.get("buffer_count", 2))}
-        if cfg.get("sensor_mode"):
-            kwargs["sensor"] = dict(cfg["sensor_mode"])
+        self._main_size = (int(cfg.get("width", 2028)), int(cfg.get("height", 1520)))
+        lores = cfg.get("preview_lores") or (640, 480)
+        self._lores_size = (int(lores[0]), int(lores[1]))
+        self._sensor_mode = dict(cfg["sensor_mode"]) if cfg.get("sensor_mode") else None
+        self._buffer_count = int(cfg.get("buffer_count", 2))
         if self.save_raw:
-            kwargs["raw"] = {}
             self.raw_dir.mkdir(parents=True, exist_ok=True)
-        # still configuration suits long, frame-stepped exposures
-        config = self.cam.create_still_configuration(**kwargs)
-        self.cam.configure(config)
+        # start in live-preview mode: full main stream plus a cheap lores Y plane
+        self._configure_preview()
         controls = {
             "AeEnable": False,
             "AwbEnable": False,
@@ -88,12 +86,54 @@ class Picamera2Camera(Camera):
         if "LensPosition" in getattr(self.cam, "camera_controls", {}):
             controls["AfMode"] = 0  # manual
             controls["LensPosition"] = float(cfg.get("lens_position", 0.0))
+        self._controls = controls
         self.cam.set_controls(controls)
         self._applied_exposure_us = None
         self._apply_exposure()
         self.cam.start()
         for _ in range(3):  # let the locked controls take effect
             self.cam.capture_request().release()
+
+    def _configure_preview(self) -> None:
+        kwargs = {"main": {"format": "RGB888", "size": self._main_size},
+                  "lores": {"format": "YUV420", "size": self._lores_size},
+                  "buffer_count": self._buffer_count}
+        if self._sensor_mode:
+            kwargs["sensor"] = self._sensor_mode
+        self.cam.configure(self.cam.create_video_configuration(**kwargs))
+        self._preview_mode = True
+
+    def _configure_still(self) -> None:
+        kwargs = {"main": {"format": "RGB888", "size": self._main_size},
+                  "buffer_count": self._buffer_count}
+        if self._sensor_mode:
+            kwargs["sensor"] = self._sensor_mode
+        if self.save_raw:
+            kwargs["raw"] = {}
+        self.cam.configure(self.cam.create_still_configuration(**kwargs))
+        self._preview_mode = False
+
+    def enter_preview(self) -> None:
+        if self._preview_mode:
+            return
+        self.cam.stop()
+        self._configure_preview()
+        if getattr(self, "_controls", None):
+            self.cam.set_controls(self._controls)
+        self._applied_exposure_us = None
+        self._apply_exposure()
+        self.cam.start()
+
+    def enter_still(self) -> None:
+        if not self._preview_mode:
+            return
+        self.cam.stop()
+        self._configure_still()
+        if getattr(self, "_controls", None):
+            self.cam.set_controls(self._controls)
+        self._applied_exposure_us = None
+        self._apply_exposure()
+        self.cam.start()
 
     def set_exposure_s(self, seconds: float) -> None:
         self.exposure_s = float(seconds)
@@ -105,8 +145,23 @@ class Picamera2Camera(Camera):
         self.cam.set_controls({"AnalogueGain": self.analogue_gain})
 
     def preview(self):
-        """One live-view frame. Uses the same locked still path; the UI downscales."""
-        return self.capture()
+        """Live view from the lores Y plane (already grayscale, no RGB convert)."""
+        if not self._preview_mode:
+            self.enter_preview()
+        req = self.cam.capture_request()
+        try:
+            arr = req.make_array("lores")
+            md = req.get_metadata()
+        finally:
+            req.release()
+        h, w = self._lores_size[1], self._lores_size[0]
+        y = np.asarray(arr)[:h, :w]
+        gray = _to_gray(y)
+        ts = md.get("SensorTimestamp")
+        meta = {"preview": True, "lores": True}
+        if ts is not None:
+            meta["exposure_start_s"] = ts / 1e9
+        return Capture(gray, timestamp_ns=ts, meta=meta)
 
     def _apply_exposure(self) -> None:
         expo_us = int(round((self.exposure_override_s or self.exposure_s) * 1e6))
@@ -116,6 +171,8 @@ class Picamera2Camera(Camera):
             self._applied_exposure_us = expo_us
 
     def capture(self) -> Capture | None:
+        if self._preview_mode:
+            self.enter_still()
         self._apply_exposure()
         req = self.cam.capture_request()  # waits for the next completed frame
         try:

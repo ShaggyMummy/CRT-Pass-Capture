@@ -67,10 +67,15 @@ class TouchApp:
         ]
         # ALIGN
         self.align = WidgetGroup()
+        auto_on = bool(self.session.auto_comp)
+        self.align.buttons.append(Button(
+            pygame.Rect(528, 56, 256, 44),
+            "AUTO COMP: ON" if auto_on else "AUTO COMP: OFF",
+            "toggle:autocomp", active=auto_on))
         names = [("GRID", "pat:grid"), ("STAR", "pat:siemens"), ("BARS", "pat:focusbars"),
                  ("CORNER", "pat:corners"), ("CHARUCO", "pat:charuco")]
         for i, (lab, act) in enumerate(names):
-            self.align.buttons.append(Button(pygame.Rect(528, 56 + i * 52, 256, 46), lab, act,
+            self.align.buttons.append(Button(pygame.Rect(528, 104 + i * 42, 256, 38), lab, act,
                                              active=self.session.pattern_name == act.split(":")[1]))
         self.align.buttons += [
             Button(pygame.Rect(528, 320, 124, 46), "DIFF", "toggle:diff", active=self.invert_diff),
@@ -89,7 +94,11 @@ class TouchApp:
             Button(pygame.Rect(460, 400, 56, 40), "SAVE", "ov:save"),
         ]
         # CALIB
+        auto_on = bool(self.session.auto_comp)
         self.calib = WidgetGroup(buttons=[
+            Button(pygame.Rect(516, 248, 268, 48),
+                   "AUTO COMP: ON" if auto_on else "AUTO COMP: OFF",
+                   "toggle:autocomp", active=auto_on),
             Button(pygame.Rect(24, 360, 360, 56), "RUN GEOMETRY CAL", "calib:geom"),
             Button(pygame.Rect(400, 360, 376, 56), "RELOAD FILE", "calib:reload"),
         ])
@@ -189,6 +198,10 @@ class TouchApp:
         elif action == "toggle:loupe":
             self.loupe = not self.loupe
             self._ensure_widgets()
+        elif action == "toggle:autocomp":
+            s.set_auto_comp(not s.auto_comp)
+            self._status = "AUTO COMP ON" if s.auto_comp else "AUTO COMP OFF — raw preview"
+            self._ensure_widgets()
         elif action == "calib:geom":
             self._status = "calibrating geometry…"
             metrics = s.run_geometry_calibration()
@@ -258,7 +271,8 @@ class TouchApp:
     def _draw_align(self, surf: pygame.Surface) -> None:
         s = self.session
         preview = s.last_preview if s.last_preview is not None else s.last_full
-        overlay = preview_overlay(preview, s.pattern, s.preview_w, s.preview_h,
+        preview = s.compensation_preview(preview)
+        overlay = preview_overlay(preview, s.pattern_preview(), s.preview_w, s.preview_h,
                                   opacity=self.opacity, invert_diff=self.invert_diff)
         dest = pygame.Rect(12, 56, 504, 268)
         _blit_crt(surf, overlay, dest)
@@ -282,7 +296,8 @@ class TouchApp:
     def _draw_calib(self, surf: pygame.Surface) -> None:
         s = self.session
         dest = pygame.Rect(16, 60, 480, 280)
-        overlay = preview_overlay(s.last_preview, s.pattern, s.preview_w, s.preview_h, opacity=0.35)
+        preview = s.compensation_preview(s.last_preview)
+        overlay = preview_overlay(preview, s.pattern_preview(), s.preview_w, s.preview_h, opacity=0.35)
         _blit_crt(surf, overlay, dest)
         pygame.draw.rect(surf, T.LINE, dest, 1)
         m = s.calib_metrics or {}
@@ -301,7 +316,7 @@ class TouchApp:
             surf.blit(_font(22).render(line, True, T.TEXT), (516, 112 + i * 28))
         reasons = m.get("reasons") or []
         if reasons:
-            surf.blit(_font(18).render("; ".join(reasons)[:48], True, T.DANGER), (516, 290))
+            surf.blit(_font(18).render("; ".join(reasons)[:48], True, T.DANGER), (516, 228))
         self.calib.draw(surf)
 
     def _draw_tone(self, surf: pygame.Surface) -> None:
@@ -364,8 +379,9 @@ class TouchApp:
         extra = self._status
         if self.mode == "RUN":
             extra = self.session.monitor.status
+        comp = "COMP ON" if self.session.auto_comp else "COMP OFF"
         text = (f"{mode}  {self.session.display_mode}  {self.session.layout.width}x"
-                f"{self.session.layout.height}  {extra}")
+                f"{self.session.layout.height}  {comp}  {extra}")
         surf.blit(_font(20).render(text, True, T.MUTED), (10, y + 7))
 
     def save_png(self, path: str | Path) -> Path:
@@ -426,7 +442,7 @@ def run_ui(cfg: dict, *, sim: bool = False, display: str = "auto", headless: boo
 
     app = TouchApp(session)
     clock = pygame.time.Clock()
-    fps = float(cfg["ui"].get("preview_fps", 12))
+    fps = float(cfg["ui"].get("preview_fps", 24))
     n = 0
     try:
         if screenshot_dir:
@@ -442,7 +458,9 @@ def run_ui(cfg: dict, *, sim: bool = False, display: str = "auto", headless: boo
             else:
                 screen.blit(surf, (0, 0))
                 pygame.display.flip()
-            clock.tick(fps)
+            # ALIGN/CALIB target the configured live rate (default 24 fps).
+            live = app.mode in ("ALIGN", "CALIB")
+            clock.tick(fps if live else min(fps, 15.0))
             n += 1
             if frames is not None and n >= frames:
                 break

@@ -102,7 +102,10 @@ class SimulatedCamera(Camera):
         """Render the current CRT state without advancing the capture schedule."""
         from ..strategy import Capture
         img = self.render(self.clock.now())
-        return Capture(img, timestamp_ns=int(self.clock.now() * 1e9),
+        # fast-decimate to a 4:3 preview so the UI thread never blends full frames
+        import cv2
+        small = cv2.resize(img, (480, 360), interpolation=cv2.INTER_AREA)
+        return Capture(small, timestamp_ns=int(self.clock.now() * 1e9),
                        meta={"preview": True, "exposure_s": self.current_exposure_s})
 
     def set_exposure_s(self, seconds: float) -> None:

@@ -180,8 +180,15 @@ pixels and scaled to the framebuffer so grids, Siemens stars and ChArUco
 squares look square on the tube. The DSI preview panes letterbox those CRT
 images into a 4:3 viewport instead of stretching them into wide boxes.
 
-Live preview and scopes run on a downscaled buffer (~12 fps in setup
-modes, once per pass during a batch run) so the 3B+ stays responsive.
+Live preview runs on a background latest-frame thread. ALIGN/CALIB target
+about 24 fps; Composite-1 is redrawn only when the pattern or overscan
+changes. Picamera2 live view uses a 640×480 YUV420 `lores` Y plane;
+full `1640×1232` is kept for calibration and capture shots.
+
+**AUTO COMP** defaults to **OFF**. While OFF the DSI preview is the raw
+camera plus CRT pattern, and saved calibration is not applied. Toggle
+`AUTO COMP: ON` on ALIGN or CALIB after manual alignment to apply the
+solved homography / flat-field / tone model.
 
 The ALIGN tab camera overlay blends the live Pi Camera v2 / simulator
 frame with the CRT pattern. If Picamera2 is unavailable, set
