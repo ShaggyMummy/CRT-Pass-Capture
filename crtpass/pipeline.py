@@ -108,7 +108,8 @@ class Pipeline:
         o = self.cfg["output"]
         out = Path(out) if out else Path(self.cfg["paths"]["outbox"]) / f"{src.stem}{o['suffix']}.mkv"
         calib = self.ensure_calibration()
-        verifier = Verifier(self.layout, calib.homography, bool(self.cfg["verify"]["enabled"]))
+        verifier = Verifier(self.layout, calib.homography, bool(self.cfg["verify"]["enabled"]),
+                            camera_size=getattr(calib, "camera_size", None))
         work = Path(self.cfg["paths"]["work"])
         work.mkdir(parents=True, exist_ok=True)
 
@@ -140,8 +141,11 @@ class Pipeline:
                         return r.ok, r.reason
 
                     cap = self.strategy.acquire(screen, check, label)
-                    rect = calib.correct(calib.rectify_capture(cap, self.layout)
-                                         if calib.homography is not None else verifier.rectify(cap))
+                    if calib.homography is not None:
+                        warped, mask = calib.rectify_capture_masked(cap, self.layout)
+                        rect = calib.correct(warped, mask=mask)
+                    else:
+                        rect = calib.correct(verifier.rectify(cap))
                     passes[step.pass_name] = extract_content(rect, self.layout, info.width, info.height)
                     if control is not None:
                         control.on_pass(idx, p_i, step.pass_name, step.image, cap, screen)

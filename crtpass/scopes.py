@@ -118,9 +118,13 @@ def waveform(image: np.ndarray, width: int = 256, height: int = 96) -> np.ndarra
     return out
 
 
-def laplacian_sharpness(image: np.ndarray) -> float:
-    """Variance of the Laplacian — a standard live focus / sharpness meter."""
-    luma = as_luma(image)
+def laplacian_sharpness(image: np.ndarray, interior: bool = True) -> float:
+    """Variance of the Laplacian — a standard live focus / sharpness meter.
+
+    By default the score is taken on the valid interior so warp-border static
+    and the dark camera surround cannot inflate the reading.
+    """
+    luma = scope_roi(image) if interior else as_luma(image)
     if luma.size < 16:
         return 0.0
     lap = cv2.Laplacian(luma, cv2.CV_32F, ksize=3)

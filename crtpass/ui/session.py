@@ -264,9 +264,14 @@ class UiSession:
         try:
             # Preview is already small; rectify against a matching layout scale
             # by upscaling to display size only when compensation is enabled.
+            # Prefer the latest camera frame, but always scale calib H / K / maps
+            # from the recorded capture size to this frame's (w, h). Lores preview
+            # is typically 640×480 while stills / calib are 1640×1232.
             full = self.last_full if self.last_full is not None else preview
-            rect = self.calib.rectify_capture(full, self.layout)
-            corr = self.calib.correct(rect)
+            if full is None:
+                full = preview
+            rect, mask = self.calib.rectify_capture_masked(full, self.layout)
+            corr = self.calib.correct(rect, mask=mask)
             return downscale(corr, self.preview_w, self.preview_h)
         except Exception as e:
             log.debug("compensation preview failed: %s", e)
@@ -278,6 +283,13 @@ class UiSession:
             path = Path(self.cfg["paths"]["calibration"])
             if path.exists():
                 self.calib = Calibration.load(path, bool(self.cfg["calibration"].get("apply_gamma", True)))
+        if self.calib is not None and self.calib.camera_size is None:
+            # Older npz files omitted camera_size; fall back to the configured
+            # still-capture size so lores preview frames still scale correctly.
+            cam = self.cfg.get("camera") or {}
+            w, h = cam.get("width"), cam.get("height")
+            if w and h:
+                self.calib.camera_size = (int(w), int(h))
         return self.auto_comp
 
     def grab_full(self) -> np.ndarray:

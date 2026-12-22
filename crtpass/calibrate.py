@@ -8,6 +8,9 @@ Sequence:
 Correction applied to every rectified capture:
   linear = clip((img - black) / (white - black), 0, 1) ** (1 / crt_gamma)   [optional gamma]
 The exponent 1/gamma undoes the CRT phosphor response so pass values are linear again.
+Homography, camera matrix and flat-field maps are scaled from the recorded
+calibration camera size to the incoming frame (lores preview or a CAMERA-tab
+resolution). Flat-field gain is clamped and warp-border pixels stay black.
 """
 from __future__ import annotations
 
@@ -19,8 +22,14 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .geometry import homography_from_fiducials, rectify
+from .geometry import (homography_from_fiducials, rectify, rectify_with_mask,
+                       scale_camera_matrix, scale_homography)
 from .layout import Layout
+
+# Flat-field gain ceiling. Dividing by near-zero (white-black) edges otherwise
+# turns sensor dark noise into bright salt-and-pepper speckles.
+FLAT_FIELD_GAIN_MAX = 4.0
+FLAT_FIELD_DENOM_MIN = 1.0 / FLAT_FIELD_GAIN_MAX
 
 log = logging.getLogger(__name__)
 
@@ -41,30 +50,77 @@ class Calibration:
     tone_lut: np.ndarray | None = None         # 256-entry captured->linear map
     metrics: dict | None = None
 
+    def camera_matrix(self, size: tuple[int, int] | None = None) -> np.ndarray:
+        """Pinhole K for ``size`` (width, height), scaled from the calibration size."""
+        if size is None:
+            size = self.camera_size
+        if size is None:
+            raise CalibrationError("camera size unknown; cannot build camera matrix")
+        w, h = int(size[0]), int(size[1])
+        if self.camera_size:
+            src_w, src_h = int(self.camera_size[0]), int(self.camera_size[1])
+            K_src = np.array([[src_w, 0, src_w / 2.0], [0, src_w, src_h / 2.0], [0, 0, 1]],
+                             dtype=np.float32)
+            return scale_camera_matrix(K_src, (src_w, src_h), (w, h))
+        return np.array([[w, 0, w / 2.0], [0, w, h / 2.0], [0, 0, 1]], dtype=np.float32)
+
+    def homography_for(self, frame_size: tuple[int, int]) -> np.ndarray:
+        """Homography scaled from the recorded calibration camera size to ``frame_size``."""
+        return scale_homography(self.homography, self.camera_size, frame_size)
+
     def undistort(self, capture: np.ndarray) -> np.ndarray:
         """Undo a mild radial distortion before the homography, if k1 is set."""
         if not self.dist_k1 or abs(self.dist_k1) < 1e-8:
             return capture
         h, w = capture.shape[:2]
         k1 = float(self.dist_k1)
-        cam = np.array([[w, 0, w / 2.0], [0, w, h / 2.0], [0, 0, 1]], dtype=np.float32)
+        cam = self.camera_matrix((w, h))
         dist = np.array([k1, 0, 0, 0, 0], dtype=np.float32)
         return cv2.undistort(capture.astype(np.float32), cam, dist)
 
     def rectify_capture(self, capture: np.ndarray, layout: Layout) -> np.ndarray:
         """Undistort (optional) then warp the camera image into display space."""
-        from .geometry import rectify
-        return rectify(self.undistort(capture), self.homography, layout)
+        warped, mask = self.rectify_capture_masked(capture, layout)
+        self._valid_mask = mask
+        return warped
 
-    def correct(self, rectified: np.ndarray) -> np.ndarray:
-        denom = self.white - self.black
-        denom = np.where(np.abs(denom) < 1e-3, 1e-3, denom)
-        lin = np.clip((rectified - self.black) / denom, 0.0, 1.0)
+    def rectify_capture_masked(self, capture: np.ndarray, layout: Layout
+                               ) -> tuple[np.ndarray, np.ndarray]:
+        """Rectify and return the valid-pixel mask for out-of-bounds samples."""
+        und = self.undistort(capture)
+        h, w = und.shape[:2]
+        H = self.homography_for((w, h))
+        return rectify_with_mask(und, H, layout)
+
+    def _maps_for(self, shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+        """Resize flat-field maps to the rectified frame if calibration size differs."""
+        h, w = int(shape[0]), int(shape[1])
+        black = np.asarray(self.black, dtype=np.float32)
+        white = np.asarray(self.white, dtype=np.float32)
+        if black.shape != (h, w):
+            black = cv2.resize(black, (w, h), interpolation=cv2.INTER_LINEAR)
+        if white.shape != (h, w):
+            white = cv2.resize(white, (w, h), interpolation=cv2.INTER_LINEAR)
+        return black, white
+
+    def correct(self, rectified: np.ndarray, mask: np.ndarray | None = None) -> np.ndarray:
+        img = np.asarray(rectified, dtype=np.float32)
+        if img.ndim == 3:
+            img = img[..., :3].mean(axis=2)
+        black, white = self._maps_for(img.shape[:2])
+        denom = np.maximum(white - black, FLAT_FIELD_DENOM_MIN)
+        gain = np.minimum(1.0 / denom, FLAT_FIELD_GAIN_MAX)
+        lin = np.clip((img - black) * gain, 0.0, 1.0)
         if self.tone_lut is not None:
             idx = np.clip(np.round(lin * 255.0), 0, 255).astype(np.int32)
             lin = self.tone_lut[idx]
         elif self.apply_gamma and self.crt_gamma and self.crt_gamma != 1.0:
             lin = lin ** (1.0 / self.crt_gamma)
+        if mask is not None:
+            m = np.asarray(mask, dtype=np.float32)
+            if m.shape != lin.shape:
+                m = cv2.resize(m, (lin.shape[1], lin.shape[0]), interpolation=cv2.INTER_NEAREST)
+            lin = np.where(m > 0.5, lin, 0.0)
         return lin.astype(np.float32)
 
     def save(self, path: str | Path) -> None:
@@ -123,8 +179,11 @@ def calibrate(strategy, layout: Layout, crt_gamma: float = 1.0, apply_gamma: boo
               average: int = 2) -> Calibration:
     whites, blacks = [], []
     H = None
+    camera_size = None
     for _ in range(max(1, average)):
         wcap = _capture_field(strategy, layout, 1.0)
+        if camera_size is None:
+            camera_size = (int(wcap.shape[1]), int(wcap.shape[0]))
         if H is None:
             H = homography_from_fiducials(wcap, layout)
             if H is None:
@@ -137,7 +196,7 @@ def calibrate(strategy, layout: Layout, crt_gamma: float = 1.0, apply_gamma: boo
     if float(np.median(white[y:y + h, x:x + w] - black[y:y + h, x:x + w])) < 0.02:
         raise CalibrationError("white and black fields are too similar; check exposure/CRT")
     log.info("calibration ok (gamma %.2f, apply=%s)", crt_gamma, apply_gamma)
-    return Calibration(H, black, white, crt_gamma, apply_gamma)
+    return Calibration(H, black, white, crt_gamma, apply_gamma, camera_size=camera_size)
 
 
 def identity_calibration(layout: Layout) -> Calibration:

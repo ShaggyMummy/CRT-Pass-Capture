@@ -188,7 +188,11 @@ full `1640×1232` is kept for calibration and capture shots.
 **AUTO COMP** defaults to **OFF**. While OFF the DSI preview is the raw
 camera plus CRT pattern, and saved calibration is not applied. Toggle
 `AUTO COMP: ON` on ALIGN or CALIB after manual alignment to apply the
-solved homography / flat-field / tone model.
+solved homography / flat-field / tone model. When ON, that model is scaled
+from its recorded capture size (typically 1640×1232) to the live frame
+(640×480 lores preview or any later CAMERA resolution). Flat-field gain is
+capped at 4× and out-of-bounds warp pixels stay black, so the compensated
+CRT image fills the 4:3 pane without border static.
 
 The ALIGN tab camera overlay blends the live Pi Camera v2 / simulator
 frame with the CRT pattern. If Picamera2 is unavailable, set

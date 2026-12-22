@@ -18,15 +18,22 @@ class VerifyResult:
 
 
 class Verifier:
-    def __init__(self, layout: Layout, homography: np.ndarray | None, enabled: bool = True):
+    def __init__(self, layout: Layout, homography: np.ndarray | None, enabled: bool = True,
+                 camera_size: tuple[int, int] | None = None):
         self.layout = layout
         self.H = homography
         self.enabled = enabled
+        self.camera_size = camera_size
 
     def rectify(self, capture: np.ndarray) -> np.ndarray:
         if self.H is None:
             return capture
-        return rectify(capture, self.H, self.layout)
+        from .geometry import scale_homography
+        h, w = capture.shape[:2]
+        H = self.H
+        if self.camera_size:
+            H = scale_homography(self.H, self.camera_size, (w, h))
+        return rectify(capture, H, self.layout)
 
     def check(self, capture: np.ndarray, pass_name: str, frame_index: int) -> VerifyResult:
         rect = self.rectify(capture)

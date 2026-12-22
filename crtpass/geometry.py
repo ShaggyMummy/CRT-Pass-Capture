@@ -66,7 +66,61 @@ def homography_from_fiducials(img: np.ndarray, layout: Layout) -> np.ndarray | N
     return cv2.getPerspectiveTransform(pts, layout.fiducial_centers)
 
 
+def scale_homography(H: np.ndarray, src_size: tuple[int, int] | None,
+                     dst_size: tuple[int, int]) -> np.ndarray:
+    """Rescale a camera→display homography from ``src_size`` to ``dst_size``.
+
+    ``src_size`` / ``dst_size`` are ``(width, height)``. A point in the destination
+    frame is mapped back into the calibration camera space, then through ``H``.
+    """
+    H = np.asarray(H, dtype=np.float64)
+    if src_size is None:
+        return H.astype(np.float32)
+    sw, sh = int(src_size[0]), int(src_size[1])
+    dw, dh = int(dst_size[0]), int(dst_size[1])
+    if sw <= 0 or sh <= 0 or (sw == dw and sh == dh):
+        return H.astype(np.float32)
+    # dst pixel (x, y) corresponds to src pixel (x * sw/dw, y * sh/dh)
+    S = np.array([[sw / float(dw), 0.0, 0.0],
+                  [0.0, sh / float(dh), 0.0],
+                  [0.0, 0.0, 1.0]], dtype=np.float64)
+    return (H @ S).astype(np.float32)
+
+
+def scale_camera_matrix(K: np.ndarray, src_size: tuple[int, int],
+                        dst_size: tuple[int, int]) -> np.ndarray:
+    """Scale a pinhole camera matrix from ``src_size`` to ``dst_size``."""
+    K = np.asarray(K, dtype=np.float64).copy()
+    sw, sh = int(src_size[0]), int(src_size[1])
+    dw, dh = int(dst_size[0]), int(dst_size[1])
+    if sw <= 0 or sh <= 0 or (sw == dw and sh == dh):
+        return K.astype(np.float32)
+    sx, sy = dw / float(sw), dh / float(sh)
+    K[0, 0] *= sx
+    K[1, 1] *= sy
+    K[0, 2] *= sx
+    K[1, 2] *= sy
+    return K.astype(np.float32)
+
+
 def rectify(img: np.ndarray, H: np.ndarray, layout: Layout) -> np.ndarray:
-    """Warp a camera image into display coordinates."""
-    return cv2.warpPerspective(img.astype(np.float32), H, (layout.width, layout.height),
-                               flags=cv2.INTER_LINEAR)
+    """Warp a camera image into display coordinates. Out-of-bounds pixels are black."""
+    warped, _ = rectify_with_mask(img, H, layout)
+    return warped
+
+
+def rectify_with_mask(img: np.ndarray, H: np.ndarray, layout: Layout
+                      ) -> tuple[np.ndarray, np.ndarray]:
+    """Warp into display space and return a valid-pixel mask (1 = sampled, 0 = OOB)."""
+    src = np.asarray(img, dtype=np.float32)
+    size = (int(layout.width), int(layout.height))
+    warped = cv2.warpPerspective(src, np.asarray(H, dtype=np.float32), size,
+                                 flags=cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    ones = np.ones(src.shape[:2], dtype=np.float32)
+    mask = cv2.warpPerspective(ones, np.asarray(H, dtype=np.float32), size,
+                               flags=cv2.INTER_NEAREST,
+                               borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    mask = (mask > 0.5).astype(np.float32)
+    warped = np.where(mask > 0.5, warped, 0.0).astype(np.float32)
+    return warped, mask
