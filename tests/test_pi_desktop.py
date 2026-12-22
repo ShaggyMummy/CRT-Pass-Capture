@@ -43,12 +43,16 @@ def test_install_pi_desktop_is_idempotent(tmp_path):
     auto = autostart.read_text()
     assert auto.count("wlr-randr --output DSI-1 --pos 0,0 --output Composite-1 --pos 800,0") == 1
 
-    composite = (home / ".config" / "pcmanfm" / "LXDE-pi" / "desktop-items-Composite-1.conf").read_text()
-    assert "wallpaper_mode=color" in composite
-    assert "desktop_bg=#000000" in composite
-    assert "show_trash=0" in composite
-    dsi = (home / ".config" / "pcmanfm" / "LXDE-pi" / "desktop-items-DSI-1.conf").read_text()
-    assert "desktop_bg=" in dsi
+    for profile in ("default", "LXDE-pi"):
+        composite = (home / ".config" / "pcmanfm" / profile / "desktop-items-Composite-1.conf").read_text()
+        assert "folder=\n" in composite or composite.splitlines()[1] == "folder="
+        assert "wallpaper_mode=color" in composite
+        assert "desktop_bg=#000000" in composite
+        assert "show_documents=0" in composite
+        assert "show_trash=0" in composite
+        assert "show_mounts=0" in composite
+        dsi = (home / ".config" / "pcmanfm" / profile / "desktop-items-DSI-1.conf").read_text()
+        assert f"folder={home / 'Desktop'}" in dsi
 
     hidden = (home / ".config" / "autostart" / "squeekboard.desktop").read_text()
     assert "Hidden=true" in hidden

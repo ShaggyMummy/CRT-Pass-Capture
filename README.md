@@ -172,7 +172,10 @@ python -m crtpass ui --labwc-setup
 `--labwc-setup` / `--install-desktop` backs up non-empty existing files, makes
 **DSI-1** the primary display at `0,0`, leaves **Composite-1** at `800,0`,
 writes both trixie `~/.config/wf-panel-pi/wf-panel-pi.ini` and the legacy
-`~/.config/wf-panel-pi.ini`, paints Composite-1 black in pcmanfm, hides
+`~/.config/wf-panel-pi.ini`, writes pcmanfm desktop items under both
+`~/.config/pcmanfm/default/` (trixie) and `~/.config/pcmanfm/LXDE-pi/`,
+paints Composite-1 black with an empty desktop folder, points DSI-1 at
+`~/Desktop`, hides
 squeekboard, and adds a one-tap `CRT-Pass Capture` icon. kanshi keeps each
 output's preferred mode; labwc autostart also runs `wlr-randr` at login.
 Reload or reboot, then launch from the touchscreen. **EXIT** returns to the desktop.

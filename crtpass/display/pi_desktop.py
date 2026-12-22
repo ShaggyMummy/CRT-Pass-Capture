@@ -29,6 +29,7 @@ AUTOSTART_CMD = "wlr-randr --output DSI-1 --pos 0,0 --output Composite-1 --pos 8
 PANEL_TEXT = "[panel]\nmonitor=DSI-1\n"
 
 PCMANFM_COMPOSITE = """[*]
+folder=
 wallpaper_mode=color
 desktop_bg=#000000
 desktop_fg=#000000
@@ -37,14 +38,19 @@ show_trash=0
 show_mounts=0
 """
 
-PCMANFM_DSI = """[*]
-wallpaper_mode=color
-desktop_bg=#1a1e22
-desktop_fg=#e8eae4
-show_documents=0
-show_trash=0
-show_mounts=0
-"""
+
+def pcmanfm_dsi_conf(home: Path) -> str:
+    desktop = home / "Desktop"
+    return (
+        "[*]\n"
+        f"folder={desktop}\n"
+        "wallpaper_mode=color\n"
+        "desktop_bg=#1a1e22\n"
+        "desktop_fg=#e8eae4\n"
+        "show_documents=0\n"
+        "show_trash=0\n"
+        "show_mounts=0\n"
+    )
 
 SQUEEKBOARD_HIDDEN = """[Desktop Entry]
 Type=Application
@@ -163,10 +169,16 @@ def install_labwc_autostart(home: Path) -> Path:
 
 
 def install_pcmanfm(home: Path) -> dict[str, Path]:
-    base = home / ".config" / "pcmanfm" / "LXDE-pi"
-    composite = _write(base / "desktop-items-Composite-1.conf", PCMANFM_COMPOSITE)
-    dsi = _write(base / "desktop-items-DSI-1.conf", PCMANFM_DSI)
-    return {"pcmanfm_composite": composite, "pcmanfm_dsi": dsi}
+    """Write trixie ``default`` profile and legacy ``LXDE-pi`` profile."""
+    dsi_text = pcmanfm_dsi_conf(home)
+    written = {}
+    for profile in ("default", "LXDE-pi"):
+        base = home / ".config" / "pcmanfm" / profile
+        written[f"pcmanfm_{profile}_composite"] = _write(
+            base / "desktop-items-Composite-1.conf", PCMANFM_COMPOSITE)
+        written[f"pcmanfm_{profile}_dsi"] = _write(
+            base / "desktop-items-DSI-1.conf", dsi_text)
+    return written
 
 
 def install_squeekboard_block(home: Path, apply_live: bool = False) -> Path:
