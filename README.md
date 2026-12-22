@@ -158,8 +158,29 @@ The Pi 3B+ can drive both outputs at once under **labwc** (Wayland):
 python -m crtpass ui -c config.pi.example.yaml --display labwc --input inbox/clip.mov
 ```
 
-`--display labwc` places the pattern window on `Composite-1` and the 800×480 touch UI
-on `DSI-1`. Live preview and scopes run on a downscaled buffer (~12 fps in setup
+`--display labwc` opens two borderless SDL2 windows titled `CRT-Pass Composite-1`
+and `CRT-Pass DSI-1`. Wayland ignores `SDL_VIDEO_WINDOW_POS`, and
+`pygame.display.set_mode` can own only one window, so labwc window rules move
+each titled surface onto the named output and fullscreen it. Install the rules
+once:
+
+```bash
+python -m crtpass ui --labwc-setup
+kill -HUP $(pidof labwc)
+pkill -x squeekboard          # keep the OSK off the CRT during capture
+```
+
+The rules live in `docs/labwc-rc.xml`. `--labwc-setup` writes
+`~/.config/labwc/rc.xml` when that file is absent, otherwise
+`~/.config/labwc/crtpass-rc.xml` for a manual merge.
+
+The Curtis CRT is **4:3**. `720×480` and `720×240` composite frames use
+non-square pixels (PAR 8:9 and 4:9). Alignment patterns are drawn in square
+pixels and scaled to the framebuffer so grids, Siemens stars and ChArUco
+squares look square on the tube. The DSI preview panes letterbox those CRT
+images into a 4:3 viewport instead of stretching them into wide boxes.
+
+Live preview and scopes run on a downscaled buffer (~12 fps in setup
 modes, once per pass during a batch run) so the 3B+ stays responsive.
 
 Four modes:

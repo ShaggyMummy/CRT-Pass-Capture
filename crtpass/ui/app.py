@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 import pygame
 
+from ..aspect import letterbox_rgb
 from ..overlay import blend_overlay, focus_loupe, side_by_side
 from ..scopes import (apply_lift_gamma_gain, clipping_stats, laplacian_sharpness,
                       luma_histogram, render_histogram_rgb, render_waveform_rgb, scope_roi,
@@ -37,6 +38,12 @@ def _blit_rgb(surf: pygame.Surface, rgb: np.ndarray, dest: pygame.Rect) -> None:
     if img.get_size() != (dest.w, dest.h):
         img = pygame.transform.smoothscale(img, (dest.w, dest.h))
     surf.blit(img, dest)
+
+
+def _blit_crt(surf: pygame.Surface, rgb: np.ndarray, dest: pygame.Rect) -> None:
+    """Blit a CRT/camera preview into ``dest`` with 4:3 letterbox/pillarbox."""
+    boxed = letterbox_rgb(rgb, dest.w, dest.h, fill=T.BG)
+    _blit_rgb(surf, boxed, dest)
 
 
 class TouchApp:
@@ -229,7 +236,7 @@ class TouchApp:
         preview = s.last_preview
         overlay = blend_overlay(preview, s.pattern, opacity=self.opacity, invert_diff=self.invert_diff)
         dest = pygame.Rect(12, 56, 504, 300)
-        _blit_rgb(surf, overlay, dest)
+        _blit_crt(surf, overlay, dest)
         pygame.draw.rect(surf, T.LINE, dest, 1)
         sharp = laplacian_sharpness(preview)
         meter = pygame.Rect(12, 364, 360, 28)
@@ -247,7 +254,7 @@ class TouchApp:
         s = self.session
         dest = pygame.Rect(16, 60, 480, 280)
         overlay = blend_overlay(s.last_preview, s.pattern, opacity=0.35)
-        _blit_rgb(surf, overlay, dest)
+        _blit_crt(surf, overlay, dest)
         pygame.draw.rect(surf, T.LINE, dest, 1)
         m = s.calib_metrics or {}
         status = str(m.get("status", "idle")).upper()
@@ -273,7 +280,7 @@ class TouchApp:
         tweaked = apply_lift_gamma_gain(s.last_preview, s.lift, s.gamma, s.gain)
         dest = pygame.Rect(12, 56, 500, 148)
         rgb = np.repeat((np.clip(tweaked, 0, 1) * 255).astype(np.uint8)[:, :, None], 3, axis=2)
-        _blit_rgb(surf, rgb, dest)
+        _blit_crt(surf, rgb, dest)
         pygame.draw.rect(surf, T.LINE, dest, 1)
         scoped = scope_roi(tweaked)
         clip = clipping_stats(scoped)
@@ -358,21 +365,35 @@ def run_ui(cfg: dict, *, sim: bool = False, display: str = "auto", headless: boo
         cfg["paths"] = dict(cfg["paths"])
         cfg["paths"]["work"] = str(work)
         cfg["paths"]["calibration"] = str(work / "calibration.npz")
-    session = UiSession(cfg, sim=sim, display_mode=display, headless=headless, input_path=input_path)
-    _init_pygame(session.headless)
-    screen = None
-    ui_window = ui_renderer = None
-    if session.headless:
-        screen = pygame.display.set_mode((T.UI_W, T.UI_H))
-    elif session.display_mode == "labwc":
-        from pygame._sdl2.video import Renderer, Texture, Window
-        pos = session.layout_info["touch_pos"]
-        ui_window = Window("CRT-Pass DSI-1", size=(T.UI_W, T.UI_H), position=pos, borderless=True)
-        ui_renderer = Renderer(ui_window)
-        screen = pygame.display.set_mode((T.UI_W, T.UI_H), pygame.HIDDEN)
+    # Resolve the display mode before opening windows. labwc needs pygame up
+    # first so both SDL2 surfaces can be created without pygame.display.set_mode
+    # (that call owns a single window and would drop the CRT surface).
+    from ..display.routing import choose_display_mode
+    mode = choose_display_mode(display, sim or cfg["backend"]["display"] == "simulator",
+                               headless or bool(screenshot_dir))
+    host = None
+    if mode == "labwc":
+        from ..display.crt_window import DualWindowHost
+        from ..display.labwc import prepare_wayland_env
+        prepare_wayland_env()
+        _init_pygame(False)
+        layout = __import__("crtpass.display.routing", fromlist=["resolve_layout"]).resolve_layout(cfg)
+        host = DualWindowHost(layout["crt_size"], layout["touch_size"],
+                              crt_pos=layout["crt_pos"], ui_pos=layout["touch_pos"])
+        session = UiSession(cfg, sim=sim, display_mode="labwc", headless=False,
+                            input_path=input_path, crt_host=host)
     else:
-        os.environ["SDL_VIDEO_WINDOW_POS"] = "80,80"
-        screen = pygame.display.set_mode((T.UI_W, T.UI_H))
+        session = UiSession(cfg, sim=sim, display_mode=display, headless=headless,
+                            input_path=input_path)
+        _init_pygame(session.headless)
+
+    screen = None
+    if host is None:
+        if session.headless:
+            screen = pygame.display.set_mode((T.UI_W, T.UI_H))
+        else:
+            os.environ["SDL_VIDEO_WINDOW_POS"] = "80,80"
+            screen = pygame.display.set_mode((T.UI_W, T.UI_H))
 
     app = TouchApp(session)
     clock = pygame.time.Clock()
@@ -387,11 +408,8 @@ def run_ui(cfg: dict, *, sim: bool = False, display: str = "auto", headless: boo
                 app.handle_event(event)
             app.tick_preview()
             surf = app.draw()
-            if ui_renderer is not None:
-                from pygame._sdl2.video import Texture
-                tex = Texture.from_surface(ui_renderer, surf)
-                ui_renderer.blit(tex)
-                ui_renderer.present()
+            if host is not None:
+                host.present_ui(surf)
             else:
                 screen.blit(surf, (0, 0))
                 pygame.display.flip()
@@ -401,6 +419,8 @@ def run_ui(cfg: dict, *, sim: bool = False, display: str = "auto", headless: boo
                 break
     finally:
         session.close()
+        if host is not None:
+            host.close()
         pygame.quit()
     return 0
 

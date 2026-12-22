@@ -4,6 +4,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from .aspect import letterbox_rgb
 from .scopes import as_luma, downscale
 
 
@@ -87,7 +88,7 @@ def side_by_side(left: np.ndarray, right: np.ndarray, width: int, height: int,
             rgb = src
             if rgb.dtype != np.uint8:
                 rgb = np.clip(rgb * (255.0 if float(np.max(rgb)) <= 1.5 else 1.0), 0, 255).astype(np.uint8)
-        fitted = cv2.resize(rgb, (half, height), interpolation=cv2.INTER_AREA)
+        fitted = letterbox_rgb(rgb, half, height)
         x0 = 0 if i == 0 else half + gap
         canvas[:, x0:x0 + half] = fitted
     return canvas

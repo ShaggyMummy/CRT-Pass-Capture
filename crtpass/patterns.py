@@ -9,6 +9,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+from .aspect import needs_dar_correction, square_pixel_size, to_framebuffer
 from .layout import Layout
 
 # Names shown on the Align tab, in cycle order.
@@ -25,9 +26,33 @@ def _as_layout(width: int, height: int, layout: Layout | None) -> Layout:
     return layout if layout is not None else Layout(width, height)
 
 
+def _rasterize_geometry(width: int, height: int, layout: Layout | None, fiducials: bool,
+                        painter) -> np.ndarray:
+    """Draw geometry in square pixels, then scale to the NTSC framebuffer.
+
+    Circles, grids and ChArUco squares stay square on a 4:3 CRT even though
+    720×480 / 720×240 pixels are not square. Fiducials are stamped afterwards
+    in framebuffer coordinates so the existing finder still sees them.
+    """
+    lay = _as_layout(width, height, layout)
+    if needs_dar_correction(width, height):
+        sw, sh = square_pixel_size(width, height)
+        frame = to_framebuffer(painter(sw, sh, Layout(sw, sh), False), width, height)
+    else:
+        frame = painter(width, height, lay, False)
+    if fiducials:
+        lay.draw_fiducials(frame)
+    return frame
+
+
 def crosshair_grid(width: int, height: int, spacing: int = 40, layout: Layout | None = None,
                    fiducials: bool = True) -> np.ndarray:
     """Evenly spaced grid plus a centre crosshair and a one-pixel border."""
+    return _rasterize_geometry(width, height, layout, fiducials,
+                               lambda w, h, lay, _f: _crosshair_grid_raw(w, h, spacing))
+
+
+def _crosshair_grid_raw(width: int, height: int, spacing: int = 40) -> np.ndarray:
     frame = _blank(width, height, 0.0)
     spacing = max(8, int(spacing))
     for x in range(0, width, spacing):
@@ -42,14 +67,17 @@ def crosshair_grid(width: int, height: int, spacing: int = 40, layout: Layout | 
     frame[max(0, cy - 1):min(height, cy + 2), max(0, cx - 12):min(width, cx + 13)] = 1.0
     frame[0, :] = frame[-1, :] = 1.0
     frame[:, 0] = frame[:, -1] = 1.0
-    if fiducials:
-        _as_layout(width, height, layout).draw_fiducials(frame)
     return frame
 
 
 def siemens_star(width: int, height: int, spokes: int = 36, layout: Layout | None = None,
                  fiducials: bool = True) -> np.ndarray:
     """Siemens star: radial spokes that merge toward the centre as focus falls."""
+    return _rasterize_geometry(width, height, layout, fiducials,
+                               lambda w, h, lay, _f: _siemens_star_raw(w, h, spokes))
+
+
+def _siemens_star_raw(width: int, height: int, spokes: int = 36) -> np.ndarray:
     yy, xx = np.mgrid[0:height, 0:width]
     cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
     ang = np.arctan2(yy - cy, xx - cx)
@@ -57,8 +85,6 @@ def siemens_star(width: int, height: int, spokes: int = 36, layout: Layout | Non
     # keep a small white hub so the centre does not alias into a grey blob
     r = np.hypot(xx - cx, yy - cy)
     star[r < 4] = 1.0
-    if fiducials:
-        _as_layout(width, height, layout).draw_fiducials(star)
     return star
 
 
@@ -92,11 +118,15 @@ def focus_bars(width: int, height: int, layout: Layout | None = None,
     return frame
 
 
-def corner_borders(width: int, height: int, layout: Layout | None = None) -> np.ndarray:
+def corner_borders(width: int, height: int, layout: Layout | None = None,
+                   fiducials: bool = True) -> np.ndarray:
     """Active-area corner brackets and the four layout fiducials."""
-    lay = _as_layout(width, height, layout)
-    frame = lay.blank()
-    lay.draw_fiducials(frame)
+    return _rasterize_geometry(width, height, layout, fiducials,
+                               lambda w, h, lay, _f: _corner_borders_raw(w, h))
+
+
+def _corner_borders_raw(width: int, height: int) -> np.ndarray:
+    frame = _blank(width, height, 0.0)
     m = 4
     t = 3
     L = max(24, min(width, height) // 8)
@@ -133,7 +163,14 @@ def _charuco_board(squares_x: int = 8, squares_y: int = 6):
 def charuco_board(width: int, height: int, layout: Layout | None = None,
                   squares: tuple[int, int] = (8, 6), fiducials: bool = True) -> np.ndarray:
     """ChArUco board letterboxed into the content area, with optional fiducials."""
-    lay = _as_layout(width, height, layout)
+    return _rasterize_geometry(
+        width, height, layout, fiducials,
+        lambda w, h, lay, _f: _charuco_board_raw(w, h, lay, squares))
+
+
+def _charuco_board_raw(width: int, height: int, layout: Layout,
+                       squares: tuple[int, int]) -> np.ndarray:
+    lay = layout
     board = _charuco_board(*squares)
     x, y, w, h = lay.content_rect
     if hasattr(board, "generateImage"):
@@ -147,8 +184,6 @@ def charuco_board(width: int, height: int, layout: Layout | None = None,
         tile = cv2.resize(tile, (w, h), interpolation=cv2.INTER_NEAREST)
     frame = lay.blank()
     frame[y:y + h, x:x + w] = tile
-    if fiducials:
-        lay.draw_fiducials(frame)
     return frame
 
 

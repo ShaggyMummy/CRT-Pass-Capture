@@ -81,6 +81,8 @@ def main(argv: list[str] | None = None) -> int:
     u.add_argument("--input", help="source video for the RUN tab")
     u.add_argument("--screenshot", help="write 800x480 tab PNGs to this directory and exit")
     u.add_argument("--frames", type=int, default=None, help="exit after N UI frames (tests)")
+    u.add_argument("--labwc-setup", action="store_true",
+                   help="print labwc dual-display setup and install window rules")
 
     a = ap.parse_args(argv)
     _log(a.verbose)
@@ -148,6 +150,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if a.cmd == "ui":
+        if a.labwc_setup:
+            from .display.labwc import SETUP_TEXT, install_user_rc
+            print(SETUP_TEXT)
+            path = install_user_rc()
+            print(f"labwc rules: {path}")
+            return 0
         over = {}
         if a.sim:
             over = {"backend": {"display": "simulator", "camera": "simulator"}}

@@ -1,57 +1,121 @@
 """CRT output window used by the touchscreen UI (labwc / windowed / dummy).
 
 The capture pipeline still talks to a Display that accepts float32 grayscale
-frames. This backend blits those frames into a pygame window placed on
-Composite-1 (or a small desktop preview when running windowed).
+frames. Under labwc this backend owns a dedicated SDL2 window titled
+``CRT-Pass Composite-1`` so the compositor can fullscreen it on the AV output
+without touching the DSI touch UI window.
 """
 from __future__ import annotations
 
 import logging
+import os
 
 import numpy as np
 
 from . import Display
+from .labwc import CRT_TITLE
 
 log = logging.getLogger(__name__)
 
 
+def _frame_surface(pygame, frame: np.ndarray):
+    g = (np.clip(frame, 0, 1) * 255).astype(np.uint8)
+    rgb = np.repeat(g[:, :, None], 3, axis=2)
+    return pygame.surfarray.make_surface(np.transpose(rgb, (1, 0, 2)))
+
+
 class CrtWindowDisplay(Display):
+    """SDL2 CRT window. Does not call ``pygame.display.set_mode``."""
+
     def __init__(self, width: int, height: int, position: tuple[int, int] = (0, 0),
-                 fullscreen: bool = False, caption: str = "CRT Composite-1"):
+                 fullscreen: bool = False, caption: str = CRT_TITLE):
         import pygame
+        from pygame._sdl2.video import Renderer, Window
+
+        if not pygame.get_init():
+            pygame.init()
+        if not pygame.display.get_init():
+            pygame.display.init()
         self._pg = pygame
         self.width = int(width)
         self.height = int(height)
-        flags = pygame.NOFRAME
-        if fullscreen:
-            flags |= pygame.FULLSCREEN
-        pygame.display.set_caption(caption)
+        self.caption = caption
+        # Wayland ignores absolute positions; labwc window rules place the
+        # titled surface. Position is still passed as a hint for X11/dummy.
+        self._window = Window(caption, size=(self.width, self.height),
+                              position=position, borderless=True,
+                              fullscreen_desktop=bool(fullscreen))
+        self._renderer = Renderer(self._window)
+        self.history_frame = np.zeros((self.height, self.width), np.float32)
         try:
-            self._screen = pygame.display.set_mode((self.width, self.height), flags,
-                                                   vsync=0)
-        except TypeError:
-            self._screen = pygame.display.set_mode((self.width, self.height), flags)
-        os_pos = f"{int(position[0])},{int(position[1])}"
-        try:
-            import os
-            os.environ["SDL_VIDEO_WINDOW_POS"] = os_pos
+            pygame.mouse.set_visible(False)
         except Exception:
             pass
-        self.history_frame = np.zeros((self.height, self.width), np.float32)
 
     def show(self, frame: np.ndarray) -> None:
         if frame.shape != (self.height, self.width):
             raise ValueError(f"display frame shape {frame.shape} != {(self.height, self.width)}")
         self.history_frame = frame.astype(np.float32)
-        g = (np.clip(frame, 0, 1) * 255).astype(np.uint8)
-        rgb = np.repeat(g[:, :, None], 3, axis=2)
-        surf = self._pg.surfarray.make_surface(np.transpose(rgb, (1, 0, 2)))
-        self._screen.blit(surf, (0, 0))
-        self._pg.display.flip()
+        from pygame._sdl2.video import Texture
+        surf = _frame_surface(self._pg, frame)
+        tex = Texture.from_surface(self._renderer, surf)
+        self._renderer.blit(tex)
+        self._renderer.present()
 
     def close(self) -> None:
-        # The UI owns pygame lifetime; do not quit the whole library here.
-        pass
+        try:
+            self._window.destroy()
+        except Exception:
+            pass
+
+
+class DualWindowHost:
+    """Two SDL2 windows: CRT patterns on Composite-1, touch UI on DSI-1."""
+
+    def __init__(self, crt_size: tuple[int, int], ui_size: tuple[int, int],
+                 crt_pos: tuple[int, int] = (0, 0), ui_pos: tuple[int, int] = (720, 0),
+                 crt_title: str = CRT_TITLE, ui_title: str = "CRT-Pass DSI-1"):
+        import pygame
+        from pygame._sdl2.video import Renderer, Window
+
+        if not pygame.get_init():
+            pygame.init()
+        if not pygame.display.get_init():
+            pygame.display.init()
+        self._pg = pygame
+        self.crt_size = (int(crt_size[0]), int(crt_size[1]))
+        self.ui_size = (int(ui_size[0]), int(ui_size[1]))
+        # Exclusive fullscreen is unreliable on Wayland; desktop fullscreen
+        # fills the output labwc assigns. Dummy/CI drivers stay windowed.
+        fs = os.environ.get("SDL_VIDEODRIVER") != "dummy"
+        self.crt = Window(crt_title, size=self.crt_size, position=crt_pos,
+                          borderless=True, fullscreen_desktop=fs)
+        self.ui = Window(ui_title, size=self.ui_size, position=ui_pos,
+                         borderless=True, fullscreen_desktop=fs)
+        self.crt_renderer = Renderer(self.crt)
+        self.ui_renderer = Renderer(self.ui)
+
+    def present_crt(self, frame: np.ndarray) -> None:
+        from pygame._sdl2.video import Texture
+        surf = _frame_surface(self._pg, frame)
+        if surf.get_size() != self.crt_size:
+            surf = self._pg.transform.scale(surf, self.crt_size)
+        tex = Texture.from_surface(self.crt_renderer, surf)
+        self.crt_renderer.blit(tex)
+        self.crt_renderer.present()
+
+    def present_ui(self, surf) -> None:
+        from pygame._sdl2.video import Texture
+        tex = Texture.from_surface(self.ui_renderer, surf)
+        self.ui_renderer.blit(tex)
+        self.ui_renderer.present()
+
+    def close(self) -> None:
+        for win in (self.crt, self.ui):
+            try:
+                win.destroy()
+            except Exception:
+                pass
 
 
 class MemoryDisplay(Display):

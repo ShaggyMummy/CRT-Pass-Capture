@@ -32,6 +32,26 @@ from ..tone import calibrate_tone
 log = logging.getLogger(__name__)
 
 
+class _MirrorDisplay:
+    """Pipeline display that also presents each frame on the labwc CRT window."""
+
+    def __init__(self, inner, host):
+        self.inner = inner
+        self.host = host
+        self.width = inner.width
+        self.height = inner.height
+
+    def show(self, frame):
+        self.inner.show(frame)
+        self.host.present_crt(frame)
+
+    def close(self):
+        self.inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
 class JobControl:
     """Pause / stop flag plus once-per-pass callback for the run monitor."""
 
@@ -69,7 +89,7 @@ class JobControl:
 
 class UiSession:
     def __init__(self, cfg: dict, *, sim: bool = False, display_mode: str = "auto",
-                 headless: bool = False, input_path: str | None = None):
+                 headless: bool = False, input_path: str | None = None, crt_host=None):
         self.cfg = cfg
         self.sim = bool(sim or cfg["backend"]["display"] == "simulator"
                         or cfg["backend"]["camera"] == "simulator")
@@ -84,6 +104,7 @@ class UiSession:
         # Interactive UI uses a real clock so preview pacing matches the panel.
         # The offline pipeline still uses VirtualClock when constructed on its own.
         self.clock = RealClock() if not self.sim else VirtualClock()
+        self.crt_host = crt_host
         self.display = self._open_display()
         cam_cfg = dict(cfg["camera"])
         if cfg["backend"]["camera"] == "simulator":
@@ -119,6 +140,16 @@ class UiSession:
     def _open_display(self):
         d = self.cfg["display"]
         w, h = int(d["width"]), int(d["height"])
+        if self.display_mode == "labwc" and self.crt_host is not None:
+            size = self.layout_info["crt_size"]
+            if size[0] and size[1]:
+                w, h = int(size[0]), int(size[1])
+                self.cfg["display"]["width"] = w
+                self.cfg["display"]["height"] = h
+                self.layout = Layout(w, h, marker_bits=MARKER_CELLS)
+            inner = (make_display("simulator", {**d, "width": w, "height": h}, self.clock)
+                     if self.sim else MemoryDisplay(w, h, self.clock))
+            return _MirrorDisplay(inner, self.crt_host)
         if self.sim or self.headless:
             if self.sim:
                 return make_display("simulator", d, self.clock)
