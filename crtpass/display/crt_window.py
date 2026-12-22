@@ -34,6 +34,22 @@ def _opaque_rgb_surface(pygame, surf):
     return surf
 
 
+def _request_fullscreen(window) -> None:
+    """Ask SDL for Wayland fullscreen after the window exists.
+
+    ``fullscreen_desktop`` at creation is unreliable on labwc. A later
+    ``set_fullscreen(True)`` maps to xdg fullscreen, which covers wf-panel-pi.
+    """
+    try:
+        window.show()
+    except Exception:
+        pass
+    try:
+        window.set_fullscreen(True)
+    except Exception as e:
+        log.debug("set_fullscreen failed: %s", e)
+
+
 def _frame_surface(pygame, frame: np.ndarray):
     g = (np.clip(frame, 0, 1) * 255).astype(np.uint8)
     rgb = np.repeat(g[:, :, None], 3, axis=2)
@@ -62,6 +78,8 @@ class CrtWindowDisplay(Display):
         self._window = Window(caption, size=(self.width, self.height),
                               position=position, borderless=True,
                               fullscreen_desktop=bool(fullscreen))
+        if fullscreen:
+            _request_fullscreen(self._window)
         self._renderer = Renderer(self._window)
         self.history_frame = np.zeros((self.height, self.width), np.float32)
         try:
@@ -103,13 +121,18 @@ class DualWindowHost:
         self._pg = pygame
         self.crt_size = (int(crt_size[0]), int(crt_size[1]))
         self.ui_size = (int(ui_size[0]), int(ui_size[1]))
-        # Exclusive fullscreen is unreliable on Wayland; desktop fullscreen
-        # fills the output labwc assigns. Dummy/CI drivers stay windowed.
+        # Dummy/CI drivers stay windowed. On Wayland, request fullscreen after
+        # show so the surface covers wf-panel-pi. labwc SetFullscreen is the
+        # compositor-side guarantee; ToggleFullscreen would undo an already
+        # fullscreen window.
         fs = os.environ.get("SDL_VIDEODRIVER") != "dummy"
         self.crt = Window(crt_title, size=self.crt_size, position=crt_pos,
-                          borderless=True, fullscreen_desktop=fs)
+                          borderless=True, fullscreen_desktop=False)
         self.ui = Window(ui_title, size=self.ui_size, position=ui_pos,
-                         borderless=True, fullscreen_desktop=fs)
+                         borderless=True, fullscreen_desktop=False)
+        if fs:
+            _request_fullscreen(self.crt)
+            _request_fullscreen(self.ui)
         self.crt_renderer = Renderer(self.crt)
         self.ui_renderer = Renderer(self.ui)
 

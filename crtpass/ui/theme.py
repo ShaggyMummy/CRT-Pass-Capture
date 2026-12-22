@@ -25,4 +25,5 @@ WHITE = (245, 246, 242)
 BLACK = (0, 0, 0)
 
 TABS = ("CAMERA", "ALIGN", "CALIB", "TONE", "RUN", "CLIPS")
-TAB_W = UI_W // len(TABS)
+EXIT_W = 72
+TAB_W = (UI_W - EXIT_W) // len(TABS)

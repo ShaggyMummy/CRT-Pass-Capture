@@ -85,7 +85,7 @@ class TouchApp:
                    active=(name == self.mode))
             for i, name in enumerate(T.TABS)
         ]
-        self.exit_btn = Button(pygame.Rect(T.UI_W - 78, T.UI_H - T.STATUS_H + 2, 72, 28),
+        self.exit_btn = Button(pygame.Rect(T.UI_W - T.EXIT_W, 0, T.EXIT_W, T.TAB_H),
                                "EXIT", "app:exit", danger=True)
         s = self.session
         cs = s.camera_settings
@@ -310,8 +310,11 @@ class TouchApp:
         if action == "noop":
             return
         if action == "app:exit":
-            self.session.stop_run()
             self.running = False
+            try:
+                self.session.stop_run()
+            except Exception:
+                log.exception("stop on exit failed")
             return
         if action.startswith("tab:"):
             self.set_mode(action.split(":", 1)[1])
@@ -515,6 +518,8 @@ class TouchApp:
         for tab in self.tabs:
             tab.active = tab.label == self.mode
             tab.draw(surf)
+        if getattr(self, "exit_btn", None) is not None:
+            self.exit_btn.draw(surf)
         drawers = {
             "CAMERA": self._draw_camera,
             "ALIGN": self._draw_align,
@@ -686,10 +691,7 @@ class TouchApp:
             extra = self.session.monitor.status
         text = (f"{mode}  {self.session.display_mode}  {self.session.layout.width}x"
                 f"{self.session.layout.height}  {extra}")
-        surf.blit(_font(20).render(text[:62], True, T.MUTED), (10, y + 7))
-        exit_btn = getattr(self, "exit_btn", None)
-        if exit_btn is not None:
-            exit_btn.draw(surf)
+        surf.blit(_font(20).render(text[:70], True, T.MUTED), (10, y + 7))
 
     def save_png(self, path: str | Path) -> Path:
         path = Path(path)

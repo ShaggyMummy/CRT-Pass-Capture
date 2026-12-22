@@ -30,7 +30,8 @@ def test_rc_xml_routes_both_outputs():
     assert 'output="Composite-1"' in RC_XML
     assert 'output="DSI-1"' in RC_XML
     assert "MoveToOutput" in RC_XML
-    assert "ToggleFullscreen" in RC_XML
+    assert "SetFullscreen" in RC_XML
+    assert "ToggleFullscreen" not in RC_XML
     assert "squeekboard" in RC_XML
     assert 'mapToOutput="DSI-1"' in RC_XML
 

@@ -48,7 +48,7 @@ def pcmanfm_dsi_conf(home: Path) -> str:
         "desktop_bg=#1a1e22\n"
         "desktop_fg=#e8eae4\n"
         "show_documents=0\n"
-        "show_trash=0\n"
+        "show_trash=1\n"
         "show_mounts=0\n"
     )
 

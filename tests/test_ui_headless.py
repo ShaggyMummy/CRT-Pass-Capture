@@ -78,7 +78,7 @@ def test_tab_touch_switches_modes(app):
     assert app.mode == "TONE"
     app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(600, 20)))
     assert app.mode == "RUN"
-    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(740, 20)))
+    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(660, 20)))
     assert app.mode == "CLIPS"
     app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(200, 20)))
     assert app.mode == "ALIGN"

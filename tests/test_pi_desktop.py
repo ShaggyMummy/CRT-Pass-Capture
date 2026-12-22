@@ -53,6 +53,8 @@ def test_install_pi_desktop_is_idempotent(tmp_path):
         assert "show_mounts=0" in composite
         dsi = (home / ".config" / "pcmanfm" / profile / "desktop-items-DSI-1.conf").read_text()
         assert f"folder={home / 'Desktop'}" in dsi
+        assert "show_trash=1" in dsi
+        assert "show_trash=0" in composite
 
     hidden = (home / ".config" / "autostart" / "squeekboard.desktop").read_text()
     assert "Hidden=true" in hidden
@@ -61,6 +63,7 @@ def test_install_pi_desktop_is_idempotent(tmp_path):
     assert 'output="Composite-1"' in rc_text
     assert 'output="DSI-1"' in rc_text
     assert 'mapToOutput="DSI-1"' in rc_text
+    assert "SetFullscreen" in rc_text
 
     desktop = home / "Desktop" / "CRT-Pass-Capture.desktop"
     apps = home / ".local" / "share" / "applications" / "crt-pass-capture.desktop"

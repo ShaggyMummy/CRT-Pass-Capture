@@ -278,7 +278,7 @@ class UiSession:
     def stop_preview_pump(self) -> None:
         self._preview_stop.set()
         if self._preview_thread is not None:
-            self._preview_thread.join(timeout=1.0)
+            self._preview_thread.join(timeout=1.5)
             self._preview_thread = None
 
     def pattern_preview(self) -> np.ndarray:
@@ -681,20 +681,36 @@ class UiSession:
         if control:
             control.stop()
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=2.0)
+            thread.join(timeout=1.5)
 
     def close(self) -> None:
         self.stop_preview_pump()
         self.stop_run()
+        self.cancel_autocal()
+        if self._calib_thread is not None and self._calib_thread.is_alive():
+            self._calib_thread.join(timeout=1.5)
         try:
             self.clips.close()
         except Exception:
             pass
-        try:
-            self.camera.close()
-        except Exception:
-            pass
-        try:
-            self.display.close()
-        except Exception:
-            pass
+        self._close_with_timeout(getattr(self.camera, "close", None), 1.5)
+        self._close_with_timeout(getattr(self.display, "close", None), 1.5)
+
+    @staticmethod
+    def _close_with_timeout(fn, timeout: float) -> None:
+        if fn is None:
+            return
+        done = threading.Event()
+
+        def run():
+            try:
+                fn()
+            except Exception:
+                log.exception("close failed")
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=run, name="crtpass-close", daemon=True)
+        worker.start()
+        if not done.wait(timeout):
+            log.warning("close timed out after %.1fs", timeout)

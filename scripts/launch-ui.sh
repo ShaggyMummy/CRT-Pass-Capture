@@ -8,6 +8,8 @@ if [[ -f .venv/bin/activate ]]; then
   source .venv/bin/activate
 fi
 export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland}"
+# labwc SetFullscreen plus SDL set_fullscreen cover wf-panel-pi on DSI-1.
+export SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS="${SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS:-0}"
 # squeekboard is a layer-shell surface; labwc window rules cannot move it.
 pkill -x squeekboard >/dev/null 2>&1 || true
 mkdir -p work

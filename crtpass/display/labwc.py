@@ -27,12 +27,13 @@ RC_XML = """<?xml version="1.0"?>
     <windowRule title="CRT-Pass Composite-1" serverDecoration="no"
                 skipTaskbar="yes" skipWindowSwitcher="yes">
       <action name="MoveToOutput" output="Composite-1"/>
-      <action name="ToggleFullscreen"/>
+      <action name="SetFullscreen"/>
       <action name="HideCursor"/>
     </windowRule>
-    <windowRule title="CRT-Pass DSI-1" serverDecoration="no">
+    <windowRule title="CRT-Pass DSI-1" serverDecoration="no"
+                skipTaskbar="yes" skipWindowSwitcher="yes">
       <action name="MoveToOutput" output="DSI-1"/>
-      <action name="ToggleFullscreen"/>
+      <action name="SetFullscreen"/>
     </windowRule>
     <!-- Keep the on-screen keyboard off the CRT. -->
     <windowRule identifier="squeekboard" title="*">
