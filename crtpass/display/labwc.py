@@ -3,7 +3,8 @@
 Wayland compositors ignore ``SDL_VIDEO_WINDOW_POS``, and ``pygame.display``
 owns a single window. The UI therefore opens two ``pygame._sdl2.video.Window``
 surfaces with stable titles and ships labwc ``windowRule`` entries that
-``MoveToOutput`` + fullscreen each title onto ``Composite-1`` or ``DSI-1``.
+``MoveToOutput`` each title onto ``Composite-1`` or ``DSI-1``. SDL then
+requests fullscreen itself; labwc has no ``SetFullscreen`` action.
 """
 from __future__ import annotations
 
@@ -27,13 +28,11 @@ RC_XML = """<?xml version="1.0"?>
     <windowRule title="CRT-Pass Composite-1" serverDecoration="no"
                 skipTaskbar="yes" skipWindowSwitcher="yes">
       <action name="MoveToOutput" output="Composite-1"/>
-      <action name="SetFullscreen"/>
       <action name="HideCursor"/>
     </windowRule>
     <windowRule title="CRT-Pass DSI-1" serverDecoration="no"
                 skipTaskbar="yes" skipWindowSwitcher="yes">
       <action name="MoveToOutput" output="DSI-1"/>
-      <action name="SetFullscreen"/>
     </windowRule>
     <!-- Keep the on-screen keyboard off the CRT. -->
     <windowRule identifier="squeekboard" title="*">
@@ -65,8 +64,8 @@ SETUP_TEXT = """CRT-Pass labwc dual-display setup (Pi 3B+)
 
 The UI opens two borderless SDL windows titled
   "CRT-Pass Composite-1"  and  "CRT-Pass DSI-1".
-labwc matches those titles, moves each window to the named output, and
-fullscreens them so Composite-1 shows the pattern instead of the wallpaper.
+labwc matches those titles and moves each window to the named output.
+SDL set_fullscreen covers the panel; labwc has no SetFullscreen action.
 """
 
 

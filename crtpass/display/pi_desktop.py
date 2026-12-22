@@ -39,18 +39,47 @@ show_mounts=0
 """
 
 
-def pcmanfm_dsi_conf(home: Path) -> str:
+def pcmanfm_dsi_conf(home: Path, existing: str | None = None) -> str:
+    """DSI desktop items. Keep an existing wallpaper; only pin folder and trash.
+
+    A missing file gets the folder and trash keys only, so setup does not
+    replace a wallpaper that pcmanfm already stores elsewhere.
+    """
     desktop = home / "Desktop"
-    return (
-        "[*]\n"
-        f"folder={desktop}\n"
-        "wallpaper_mode=color\n"
-        "desktop_bg=#1a1e22\n"
-        "desktop_fg=#e8eae4\n"
-        "show_documents=0\n"
-        "show_trash=1\n"
-        "show_mounts=0\n"
-    )
+    updates = {"folder": str(desktop), "show_trash": "1"}
+    if not existing or not existing.strip():
+        return "[*]\n" + "".join(f"{key}={value}\n" for key, value in updates.items())
+    lines = existing.splitlines()
+    if not any(line.strip() == "[*]" for line in lines):
+        lines = ["[*]", *lines]
+    out: list[str] = []
+    seen = {key: False for key in updates}
+    in_star = False
+
+    def flush_missing() -> None:
+        for key, value in updates.items():
+            if not seen[key]:
+                out.append(f"{key}={value}")
+                seen[key] = True
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_star:
+                flush_missing()
+            in_star = stripped == "[*]"
+            out.append(line)
+            continue
+        if in_star and "=" in stripped and not stripped.startswith("#"):
+            key = stripped.split("=", 1)[0].strip()
+            if key in updates:
+                out.append(f"{key}={updates[key]}")
+                seen[key] = True
+                continue
+        out.append(line)
+    if in_star:
+        flush_missing()
+    return "\n".join(out).rstrip() + "\n"
 
 SQUEEKBOARD_HIDDEN = """[Desktop Entry]
 Type=Application
@@ -170,14 +199,15 @@ def install_labwc_autostart(home: Path) -> Path:
 
 def install_pcmanfm(home: Path) -> dict[str, Path]:
     """Write trixie ``default`` profile and legacy ``LXDE-pi`` profile."""
-    dsi_text = pcmanfm_dsi_conf(home)
     written = {}
     for profile in ("default", "LXDE-pi"):
         base = home / ".config" / "pcmanfm" / profile
         written[f"pcmanfm_{profile}_composite"] = _write(
             base / "desktop-items-Composite-1.conf", PCMANFM_COMPOSITE)
+        dsi_path = base / "desktop-items-DSI-1.conf"
+        existing = dsi_path.read_text() if dsi_path.exists() else None
         written[f"pcmanfm_{profile}_dsi"] = _write(
-            base / "desktop-items-DSI-1.conf", dsi_text)
+            dsi_path, pcmanfm_dsi_conf(home, existing))
     return written
 
 
@@ -196,7 +226,7 @@ def install_squeekboard_block(home: Path, apply_live: bool = False) -> Path:
 
 def desktop_entry(root: Path) -> str:
     launch = root / "scripts" / "launch-ui.sh"
-    icon = root / "docs" / "ui" / "crt-pass-capture.svg"
+    icon = (root / "docs" / "ui" / "crt-pass-capture.png").resolve()
     return (
         "[Desktop Entry]\n"
         "Type=Application\n"

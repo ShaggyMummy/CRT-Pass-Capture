@@ -190,9 +190,8 @@ class DualWindowHost:
         self.crt_size = (int(crt_size[0]), int(crt_size[1]))
         self.ui_size = (int(ui_size[0]), int(ui_size[1]))
         # Dummy/CI drivers stay windowed. On Wayland, request fullscreen after
-        # show so the surface covers wf-panel-pi. labwc SetFullscreen is the
-        # compositor-side guarantee; ToggleFullscreen would undo an already
-        # fullscreen window.
+        # show so the surface covers wf-panel-pi. labwc window rules only
+        # MoveToOutput; fullscreen is requested by SDL after the window is shown.
         fs = os.environ.get("SDL_VIDEODRIVER") != "dummy"
         self.crt = Window(crt_title, size=self.crt_size, position=crt_pos,
                           borderless=True, fullscreen_desktop=False)
