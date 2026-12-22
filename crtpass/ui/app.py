@@ -16,7 +16,7 @@ import numpy as np
 import pygame
 
 from ..aspect import letterbox_rgb
-from ..overlay import blend_overlay, focus_loupe, side_by_side
+from ..overlay import blend_overlay, focus_loupe, preview_overlay, side_by_side
 from ..scopes import (apply_lift_gamma_gain, clipping_stats, laplacian_sharpness,
                       luma_histogram, render_histogram_rgb, render_waveform_rgb, scope_roi,
                       waveform)
@@ -78,6 +78,16 @@ class TouchApp:
         ]
         self.align.sliders.append(Slider(pygame.Rect(528, 372, 256, 48), "OVERLAY", "opacity",
                                          self.opacity, 0.0, 1.0))
+        labels = [("L-", "ov:left:-2"), ("L+", "ov:left:2"),
+                  ("R-", "ov:right:-2"), ("R+", "ov:right:2"),
+                  ("T-", "ov:top:-2"), ("T+", "ov:top:2"),
+                  ("B-", "ov:bottom:-2"), ("B+", "ov:bottom:2")]
+        for i, (lab, act) in enumerate(labels):
+            self.align.buttons.append(Button(pygame.Rect(12 + i * 48, 400, 44, 40), lab, act))
+        self.align.buttons += [
+            Button(pygame.Rect(400, 400, 56, 40), "RST", "ov:reset"),
+            Button(pygame.Rect(460, 400, 56, 40), "SAVE", "ov:save"),
+        ]
         # CALIB
         self.calib = WidgetGroup(buttons=[
             Button(pygame.Rect(24, 360, 360, 56), "RUN GEOMETRY CAL", "calib:geom"),
@@ -157,6 +167,7 @@ class TouchApp:
 
     def set_mode(self, mode: str) -> None:
         self.mode = mode
+        self.session.align_border = mode == "ALIGN"
         if mode == "ALIGN":
             self.session.show_pattern(self.session.pattern_name or "grid")
         elif mode == "TONE":
@@ -204,6 +215,19 @@ class TouchApp:
             s.pause_run()
         elif action == "run:stop":
             s.stop_run()
+        elif action.startswith("ov:"):
+            parts = action.split(":")
+            if parts[1] == "reset":
+                s.reset_overscan()
+                self._status = "overscan reset"
+            elif parts[1] == "save":
+                path = s.save_overscan()
+                self._status = f"overscan saved {path.name}"
+            else:
+                s.nudge_overscan(parts[1], int(parts[2]))
+                ov = s.overscan
+                self._status = f"overscan L{ov.left} R{ov.right} T{ov.top} B{ov.bottom}"
+            self._ensure_widgets()
 
     def tick_preview(self) -> None:
         """Refresh the downscaled camera buffer. Skipped during a live batch run."""
@@ -233,13 +257,14 @@ class TouchApp:
 
     def _draw_align(self, surf: pygame.Surface) -> None:
         s = self.session
-        preview = s.last_preview
-        overlay = blend_overlay(preview, s.pattern, opacity=self.opacity, invert_diff=self.invert_diff)
-        dest = pygame.Rect(12, 56, 504, 300)
+        preview = s.last_preview if s.last_preview is not None else s.last_full
+        overlay = preview_overlay(preview, s.pattern, s.preview_w, s.preview_h,
+                                  opacity=self.opacity, invert_diff=self.invert_diff)
+        dest = pygame.Rect(12, 56, 504, 268)
         _blit_crt(surf, overlay, dest)
         pygame.draw.rect(surf, T.LINE, dest, 1)
         sharp = laplacian_sharpness(preview)
-        meter = pygame.Rect(12, 364, 360, 28)
+        meter = pygame.Rect(12, 328, 250, 24)
         pygame.draw.rect(surf, T.PANEL, meter, border_radius=4)
         fill_w = int(min(1.0, sharp / 0.05) * (meter.w - 4))
         pygame.draw.rect(surf, T.ACCENT, (meter.x + 2, meter.y + 2, fill_w, meter.h - 4), border_radius=3)
@@ -247,13 +272,17 @@ class TouchApp:
         surf.blit(label, (meter.x + 8, meter.y + 5))
         if self.loupe:
             loupe = focus_loupe(preview, crop=40, scale=3)
-            _blit_rgb(surf, loupe, pygame.Rect(380, 360, 132, 80))
+            _blit_rgb(surf, loupe, pygame.Rect(380, 324, 132, 72))
+        ov = s.overscan
+        surf.blit(_font(18).render(
+            f"OVERSCAN  L{ov.left} R{ov.right} T{ov.top} B{ov.bottom}",
+            True, T.MUTED), (12, 356))
         self.align.draw(surf)
 
     def _draw_calib(self, surf: pygame.Surface) -> None:
         s = self.session
         dest = pygame.Rect(16, 60, 480, 280)
-        overlay = blend_overlay(s.last_preview, s.pattern, opacity=0.35)
+        overlay = preview_overlay(s.last_preview, s.pattern, s.preview_w, s.preview_h, opacity=0.35)
         _blit_crt(surf, overlay, dest)
         pygame.draw.rect(surf, T.LINE, dest, 1)
         m = s.calib_metrics or {}

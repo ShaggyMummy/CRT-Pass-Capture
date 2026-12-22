@@ -183,6 +183,15 @@ images into a 4:3 viewport instead of stretching them into wide boxes.
 Live preview and scopes run on a downscaled buffer (~12 fps in setup
 modes, once per pass during a batch run) so the 3B+ stays responsive.
 
+The ALIGN tab camera overlay blends the live Pi Camera v2 / simulator
+frame with the CRT pattern. If Picamera2 is unavailable, set
+`backend.camera: v4l2` to preview through OpenCV/V4L2.
+
+Curtis overscan: ALIGN has L/R/T/B steppers, **RST** and **SAVE**. Margins
+shrink the active picture into a 4:3 safe rectangle on Composite-1 with
+black outside it. SAVE writes `work/overscan.json` and reloads on the next
+launch; `ui.overscan` in the YAML is the fallback.
+
 Four modes:
 
 1. **ALIGN** — grid / Siemens star / focus bars / corners / ChArUco on the CRT, camera overlay, diff view, loupe and focus meter on the DSI panel.

@@ -47,7 +47,8 @@ DEFAULTS: dict = {
            "preview_width": 400, "preview_height": 300,
            "crt_output": "Composite-1", "touch_output": "DSI-1",
            "crt_position": [0, 0], "touch_position": [720, 0],
-           "crt_size": [720, 480], "touch_size": [800, 480]},
+           "crt_size": [720, 480], "touch_size": [800, 480],
+           "overscan": {"left": 0, "right": 0, "top": 0, "bottom": 0}},
 }
 
 PATH_KEYS = set(DEFAULTS["paths"]) | {"camera.raw_dir"}

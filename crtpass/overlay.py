@@ -22,6 +22,30 @@ def match_pattern(camera: np.ndarray, pattern: np.ndarray) -> np.ndarray:
     return pat
 
 
+def camera_is_live(camera: np.ndarray, min_mean: float = 1e-4) -> bool:
+    """True when the preview buffer actually contains a camera frame."""
+    if camera is None:
+        return False
+    luma = as_luma(camera)
+    return bool(luma.size) and float(np.max(luma)) > min_mean
+
+
+def preview_overlay(camera: np.ndarray, pattern: np.ndarray, width: int, height: int,
+                    opacity: float = 0.45, invert_diff: bool = False) -> np.ndarray:
+    """Build the 4:3 DSI overlay from the live camera and the CRT pattern.
+
+    Both feeds are resampled to the same ``width×height`` 4:3 preview so the
+    camera image stays visible under the pattern guide. A blank camera buffer
+    falls back to the pattern alone rather than a black pane.
+    """
+    w, h = int(width), int(height)
+    pat = cv2.resize(as_luma(pattern), (w, h), interpolation=cv2.INTER_AREA)
+    if not camera_is_live(camera):
+        return blend_overlay(pat, pat, opacity=1.0, invert_diff=False)
+    cam = cv2.resize(as_luma(camera), (w, h), interpolation=cv2.INTER_AREA)
+    return blend_overlay(cam, pat, opacity=opacity, invert_diff=invert_diff)
+
+
 def blend_overlay(camera: np.ndarray, pattern: np.ndarray, opacity: float = 0.45,
                   invert_diff: bool = False) -> np.ndarray:
     """Return an RGB uint8 preview.

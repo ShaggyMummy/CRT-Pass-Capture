@@ -40,6 +40,20 @@ from . import Camera
 log = logging.getLogger(__name__)
 
 
+def _to_gray(arr: np.ndarray) -> np.ndarray:
+    """Convert a Picamera2 main-stream array to grayscale float32 in [0, 1]."""
+    a = np.asarray(arr)
+    if a.ndim == 2:
+        g = a.astype(np.float32)
+    elif a.ndim == 3:
+        g = a[..., :3].astype(np.float32).mean(axis=2)
+    else:
+        raise ValueError(f"unexpected camera array shape {a.shape}")
+    if g.size and float(np.max(g)) > 1.5:
+        g = g / 255.0
+    return np.clip(g, 0.0, 1.0).astype(np.float32)
+
+
 class Picamera2Camera(Camera):
     def __init__(self, cfg: dict, clock):
         from picamera2 import Picamera2  # lazy import: only present on Pi OS
@@ -115,8 +129,7 @@ class Picamera2Camera(Camera):
                     log.warning("DNG save failed: %s", e)
         finally:
             req.release()
-        # processed RGB; the CRT image is monochrome so a plain mean is fine for v0
-        gray = arr[..., :3].astype(np.float32).mean(axis=2) / 255.0
+        gray = _to_gray(arr)
         del arr
         ts = md.get("SensorTimestamp")
         meta = {"ExposureTime": md.get("ExposureTime"), "capture_index": self.counter}

@@ -26,6 +26,7 @@ from ..layout import Layout
 from ..marker import MARKER_CELLS
 from ..patterns import render_pattern
 from ..pipeline import Pipeline
+from ..overscan import Overscan, OverscanDisplay, apply_overscan, load_overscan, save_overscan
 from ..scopes import downscale, field_exposure_seconds
 from ..tone import calibrate_tone
 
@@ -105,7 +106,11 @@ class UiSession:
         # The offline pipeline still uses VirtualClock when constructed on its own.
         self.clock = RealClock() if not self.sim else VirtualClock()
         self.crt_host = crt_host
-        self.display = self._open_display()
+        self.overscan = load_overscan(cfg)
+        self.align_border = True
+        self.display = OverscanDisplay(self._open_display(),
+                                       get_overscan=lambda: self.overscan,
+                                       draw_border=lambda: self.align_border)
         cam_cfg = dict(cfg["camera"])
         if cfg["backend"]["camera"] == "simulator":
             cam_cfg.update(cfg["simulator"])
@@ -168,16 +173,24 @@ class UiSession:
     # ---- CRT + camera --------------------------------------------------
     def show_pattern(self, name: str) -> np.ndarray:
         self.pattern_name = name
-        self.pattern = render_pattern(name, self.layout.width, self.layout.height, self.layout)
-        self.display.show(self.pattern)
+        raw = render_pattern(name, self.layout.width, self.layout.height, self.layout)
+        self.pattern_raw = raw
+        # Overlay reference is the frame actually shown on Composite-1.
+        self.pattern = apply_overscan(raw, self.overscan, border=self.align_border)
+        self.display.show(raw)
         return self.pattern
 
     def grab_preview(self) -> np.ndarray:
         cap = self.camera.preview() if hasattr(self.camera, "preview") else self.camera.capture()
-        if cap is None:
+        if cap is None or cap.image is None:
             return self.last_preview
-        self.last_full = cap.image
-        self.last_preview = downscale(cap.image, self.preview_w, self.preview_h)
+        img = np.asarray(cap.image)
+        if img.ndim == 3:
+            img = img[..., :3].astype(np.float32).mean(axis=2)
+            if img.size and float(np.max(img)) > 1.5:
+                img = img / 255.0
+        self.last_full = img.astype(np.float32)
+        self.last_preview = downscale(self.last_full, self.preview_w, self.preview_h)
         return self.last_preview
 
     def grab_full(self) -> np.ndarray:
@@ -206,6 +219,24 @@ class UiSession:
         self.analogue_gain = float(gain)
         if hasattr(self.camera, "set_analogue_gain"):
             self.camera.set_analogue_gain(self.analogue_gain)
+
+    def overscan_path(self) -> Path:
+        return Path(self.cfg["paths"]["work"]) / "overscan.json"
+
+    def nudge_overscan(self, edge: str, delta: int) -> Overscan:
+        self.overscan = self.overscan.nudge(edge, delta, self.layout.width, self.layout.height)
+        self.show_pattern(self.pattern_name)
+        return self.overscan
+
+    def reset_overscan(self) -> Overscan:
+        self.overscan = Overscan()
+        self.show_pattern(self.pattern_name)
+        return self.overscan
+
+    def save_overscan(self) -> Path:
+        path = save_overscan(self.overscan, self.overscan_path())
+        self.cfg.setdefault("ui", {})["overscan"] = self.overscan.as_dict()
+        return path
 
     # ---- calibration ---------------------------------------------------
     def run_geometry_calibration(self) -> dict:

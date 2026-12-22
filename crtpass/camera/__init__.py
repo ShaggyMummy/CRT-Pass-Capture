@@ -40,4 +40,7 @@ def make_camera(name: str, cfg: dict, clock=None, display=None) -> Camera:
     if name == "picamera2":
         from .picamera2_backend import Picamera2Camera  # lazy: Pi only
         return Picamera2Camera(cfg, clock)
+    if name in ("v4l2", "opencv"):
+        from .v4l2 import V4L2Camera
+        return V4L2Camera(cfg, clock)
     raise ValueError(f"unknown camera backend {name!r}")

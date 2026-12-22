@@ -41,3 +41,9 @@ ui:
   touch_position: [720, 0]
   crt_size: [720, 480]
   touch_size: [800, 480]
+  overscan:              # Composite-1 safe-area margins in pixels
+    left: 0
+    right: 0
+    top: 0
+    bottom: 0
+    # UI SAVE writes work/overscan.json; that sidecar overrides these values.

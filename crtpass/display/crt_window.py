@@ -18,10 +18,27 @@ from .labwc import CRT_TITLE
 log = logging.getLogger(__name__)
 
 
+def _opaque_rgb_surface(pygame, surf):
+    """Return an opaque 24-bit RGB surface for SDL2 Texture.from_surface.
+
+    Surfaces with SRCALPHA or a zero alpha channel can upload as fully
+    transparent textures on Wayland, which made the DSI preview look blank
+    after the switch to pygame._sdl2 Renderers.
+    """
+    if surf.get_bitsize() != 24 or (surf.get_flags() & pygame.SRCALPHA):
+        surf = surf.convert(24)
+    try:
+        surf.set_alpha(None)
+    except Exception:
+        pass
+    return surf
+
+
 def _frame_surface(pygame, frame: np.ndarray):
     g = (np.clip(frame, 0, 1) * 255).astype(np.uint8)
     rgb = np.repeat(g[:, :, None], 3, axis=2)
-    return pygame.surfarray.make_surface(np.transpose(rgb, (1, 0, 2)))
+    surf = pygame.surfarray.make_surface(np.transpose(rgb, (1, 0, 2)))
+    return _opaque_rgb_surface(pygame, surf)
 
 
 class CrtWindowDisplay(Display):
@@ -59,6 +76,7 @@ class CrtWindowDisplay(Display):
         from pygame._sdl2.video import Texture
         surf = _frame_surface(self._pg, frame)
         tex = Texture.from_surface(self._renderer, surf)
+        self._renderer.clear()
         self._renderer.blit(tex)
         self._renderer.present()
 
@@ -101,12 +119,15 @@ class DualWindowHost:
         if surf.get_size() != self.crt_size:
             surf = self._pg.transform.scale(surf, self.crt_size)
         tex = Texture.from_surface(self.crt_renderer, surf)
+        self.crt_renderer.clear()
         self.crt_renderer.blit(tex)
         self.crt_renderer.present()
 
     def present_ui(self, surf) -> None:
         from pygame._sdl2.video import Texture
-        tex = Texture.from_surface(self.ui_renderer, surf)
+        opaque = _opaque_rgb_surface(self._pg, surf)
+        tex = Texture.from_surface(self.ui_renderer, opaque)
+        self.ui_renderer.clear()
         self.ui_renderer.blit(tex)
         self.ui_renderer.present()
 
